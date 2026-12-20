@@ -7,11 +7,14 @@
 #   3. Only one Toolbag at a time (a second launch would freeze Bottles).
 #   4. Checks the bottle settings Toolbag needs (DXVK, VKD3D-Proton for DirectX 12, NVAPI).
 #   5. The launcher creates /dev/nvidia-uvm before a start if it's missing (NVIDIA only).
+#   6. Native GNOME/KDE file dialogs (Open, Import, Save...) instead of Wine's Windows 95 ones.
+#   7. GNOME message boxes, full size after minimize, no black box left on screen.
+#   8. Fast menus and popups without black flashes (patched Wine runner, soda-11.0-10 only).
 #
 # Run it again after a Bottles update: Bottles sometimes resets the bottle's file associations.
 # Undo: sh install.sh --uninstall
 
-import argparse, json, os, re, shutil, struct, subprocess, sys, time, zlib
+import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = '.wine-for-marmoset-toolbag.json'
@@ -20,6 +23,22 @@ APP_NAME = 'Marmoset Toolbag'
 EXE = 'toolbag.exe'
 DATA = os.path.expanduser(os.environ.get('XDG_DATA_HOME', '~/.local/share'))
 ASSUME_YES = False
+QUIET = False
+
+# 6-7: files next to toolbag.exe (comdlg32 proxy + its helpers) and in system32 (file dialog shim)
+EXE_DIR_FILES = ('comdlg32.dll', 'tbmsgbox.py', 'tbwmfix.py')
+SYSTEM32_FILES = ('zbfiledlg.dll', 'zbfiledlg.py')
+CLSIDS = ('DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7',   # FileOpenDialog
+          'C0B4E2F3-BA21-4773-8DBA-335EC946EB8B')   # FileSaveDialog
+KNOWN_DLLS = 'System\\\\ControlSet001\\\\Control\\\\Session Manager\\\\KnownDLLs'
+OVERRIDE_KEY = 'Software\\\\Wine\\\\AppDefaults\\\\toolbag.exe\\\\DllOverrides'
+
+# 8: patched winex11.so in a copy of the soda-11.0-10 runner
+BASE_RUNNER = 'soda-11.0-10'
+FIX_RUNNER = 'soda-11.0-10-toolbag'
+WINEX11 = 'lib/wine/x86_64-unix/winex11.so'
+WINEX11_BASE_SHA256 = '8e52ca306af5b2a7de6567dd5258b8c9a1890565d5a4f30f80e9ecdf1351c4ff'
+RUNNER_MARKER = '.' + 'wine-for-marmoset-toolbag'
 
 OPEN_CMD = '"C:\\windows\\system32\\winebrowser.exe" "%1"'
 # Wine's own image classes: their "open" points to Internet Explorer
@@ -29,7 +48,8 @@ HOST_EXTS = ('.tga', '.exr', '.psd', '.tif', '.tiff', '.hdr')
 
 
 def say(msg=''):
-    print(msg, flush=True)
+    if not QUIET:
+        print(msg, flush=True)
 
 
 def ok(msg):
@@ -288,7 +308,8 @@ def install_launcher(root, bottle, bdir, program, exe, state):
     os.makedirs(os.path.dirname(launcher), exist_ok=True)
     script = open(os.path.join(HERE, 'files', 'launch.sh')).read()
     for key, value in (('CLI', cli), ('BOTTLE', bottle), ('PROGRAM', program), ('PREFIX', bdir),
-                       ('EXE', os.path.basename(exe)), ('NAME', APP_NAME), ('ICON', icon)):
+                       ('EXE', os.path.basename(exe)), ('NAME', APP_NAME), ('ICON', icon),
+                       ('REPAIR', keep_copy())):
         script = script.replace('@%s@' % key, value.replace("'", "'\\''"))
     with open(launcher, 'w') as f:
         f.write(script)
@@ -337,6 +358,200 @@ def uninstall_launcher(state):
             os.unlink(p)
     subprocess.run(['update-desktop-database', os.path.join(DATA, 'applications')], capture_output=True)
     ok('launcher and icon removed')
+
+
+# ---- 6-7: native dialogs and window fixes ---------------------------------------------
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def files_dir():
+    """files/ of this package (or of the copy the installer keeps for --repair)."""
+    return os.path.join(HERE, 'files')
+
+
+def copy_if_changed(src, dst):
+    if os.path.exists(dst) and sha256(dst) == sha256(src):
+        return False
+    tmp = dst + '.new'
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)          # never overwrite a DLL in place: a running Wine may have it mapped
+    return True
+
+
+def native_changes(system_reg_text, user_reg_text):
+    """The registry values fixes 6-7 need: [(file, key, name, raw value or None)]"""
+    out = [('system', 'Software\\\\Classes\\\\CLSID\\\\{%s}\\\\InprocServer32' % c, None,
+            reg_str('C:\\windows\\system32\\zbfiledlg.dll')) for c in CLSIDS]
+    # comdlg32 is a "known DLL", always loaded from system32; Toolbag's own copy needs it off that list
+    out.append(('system', KNOWN_DLLS, 'comdlg32', None))
+    out.append(('user', OVERRIDE_KEY, 'comdlg32', reg_str('native,builtin')))
+    return out
+
+
+def apply_native(bdir, exe, state, quiet=False):
+    """Fixes 6-7. Returns the number of things changed."""
+    changed = 0
+    exe_dir = os.path.dirname(exe)
+    sys32 = os.path.join(bdir, 'drive_c', 'windows', 'system32')
+    for f in EXE_DIR_FILES:
+        changed += copy_if_changed(os.path.join(files_dir(), f), os.path.join(exe_dir, f))
+    for f in SYSTEM32_FILES:
+        changed += copy_if_changed(os.path.join(files_dir(), f), os.path.join(sys32, f))
+    st = state.setdefault('native', {'old': {}})
+    st['exe_dir'] = exe_dir
+    texts = {}
+    for which in ('system', 'user'):
+        path = os.path.join(bdir, which + '.reg')
+        texts[which] = open(path, encoding='utf-8', errors='surrogateescape').read()
+        if not os.path.exists(path + '.bak-' + TAG):
+            shutil.copy2(path, path + '.bak-' + TAG)
+    dirty = set()
+    for which, key, name, value in native_changes(texts['system'], texts['user']):
+        cur = reg_get(texts[which], key, name)
+        if cur != value:
+            st['old'].setdefault('%s|%s|%s' % (which, key, name or '@'), cur)
+            texts[which] = reg_set(texts[which], key, value, name)
+            dirty.add(which)
+            changed += 1
+    for which in dirty:
+        open(os.path.join(bdir, which + '.reg'), 'w', encoding='utf-8', errors='surrogateescape').write(texts[which])
+    return changed
+
+
+def remove_native(bdir, state):
+    st = state.get('native')
+    if not st:
+        return
+    for f in EXE_DIR_FILES:
+        p = os.path.join(st.get('exe_dir', ''), f)
+        if os.path.exists(p):
+            os.unlink(p)
+    for f in SYSTEM32_FILES:
+        p = os.path.join(bdir, 'drive_c', 'windows', 'system32', f)
+        if os.path.exists(p):
+            os.unlink(p)
+    texts = {w: open(os.path.join(bdir, w + '.reg'), encoding='utf-8', errors='surrogateescape').read()
+             for w in ('system', 'user')}
+    for k, old in st.get('old', {}).items():
+        which, key, name = k.split('|', 2)
+        texts[which] = reg_set(texts[which], key, old, None if name == '@' else name)
+    for w, t in texts.items():
+        open(os.path.join(bdir, w + '.reg'), 'w', encoding='utf-8', errors='surrogateescape').write(t)
+    ok('native file dialogs, message boxes and window fixes removed')
+
+
+# ---- 8: patched Wine runner -------------------------------------------------------------
+
+def read_yaml_value(path, key):
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            if line.startswith(key + ':'):
+                return line.split(':', 1)[1].strip().strip("'\"")
+    return None
+
+
+def set_yaml_value(path, key, value):
+    text = open(path, encoding='utf-8').read()
+    text, n = re.subn(r'^%s:.*$' % re.escape(key), '%s: %s' % (key, value), text, count=1, flags=re.M)
+    if n:
+        open(path, 'w', encoding='utf-8').write(text)
+    return n
+
+
+def runner_ok(root):
+    dst = os.path.join(root, 'runners', FIX_RUNNER)
+    return (os.path.exists(os.path.join(dst, RUNNER_MARKER)) and
+            sha256(os.path.join(dst, WINEX11)) == sha256(os.path.join(files_dir(), 'winex11.so')))
+
+
+def build_runner(root):
+    """Copy of soda-11.0-10 (hard links, no extra space) with the patched winex11.so.
+    Returns an error message or None."""
+    src = os.path.join(root, 'runners', BASE_RUNNER)
+    dst = os.path.join(root, 'runners', FIX_RUNNER)
+    if not os.path.isdir(src):
+        return f'runner {BASE_RUNNER} is not installed (Bottles: Preferences -> Runners)'
+    if sha256(os.path.join(src, WINEX11)) != WINEX11_BASE_SHA256:
+        return f'{BASE_RUNNER} is not the build the patch was made for'
+    if os.path.isdir(dst):
+        if not os.path.exists(os.path.join(dst, RUNNER_MARKER)):
+            return f'a runner called {FIX_RUNNER} already exists and was not made by this script'
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True, copy_function=os.link)
+    p = os.path.join(dst, WINEX11)
+    os.unlink(p)                                  # break the hard link before writing
+    shutil.copy2(os.path.join(files_dir(), 'winex11.so'), p)
+    open(os.path.join(dst, RUNNER_MARKER), 'w').write('made by wine-for-marmoset-toolbag; safe to delete with '
+                                                       'sh install.sh --uninstall\n')
+    return None
+
+
+def apply_runner(root, bdir, state):
+    yml = os.path.join(bdir, 'bottle.yml')
+    cur = read_yaml_value(yml, 'Runner')
+    if cur not in (BASE_RUNNER, FIX_RUNNER):
+        warn(f'the bottle uses the runner {cur}; the menu fix needs {BASE_RUNNER}, skipped.')
+        return
+    if not runner_ok(root):
+        err = build_runner(root)
+        if err:
+            warn(err + ', skipped.')
+            return
+    if cur != FIX_RUNNER:
+        state['runner'] = cur
+        set_yaml_value(yml, 'Runner', FIX_RUNNER)
+    ok(f'the bottle uses {FIX_RUNNER}: {BASE_RUNNER} with a patched winex11.so (source in src/winex11)')
+
+
+def remove_runner(root, bdir, state):
+    yml = os.path.join(bdir, 'bottle.yml')
+    if read_yaml_value(yml, 'Runner') == FIX_RUNNER:
+        set_yaml_value(yml, 'Runner', state.get('runner') or BASE_RUNNER)
+        ok('bottle runner set back to ' + (state.get('runner') or BASE_RUNNER))
+    dst = os.path.join(root, 'runners', FIX_RUNNER)
+    users = [b for b in os.listdir(os.path.join(root, 'bottles'))
+             if read_yaml_value(os.path.join(root, 'bottles', b, 'bottle.yml') , 'Runner') == FIX_RUNNER] \
+        if os.path.isdir(os.path.join(root, 'bottles')) else []
+    if os.path.exists(os.path.join(dst, RUNNER_MARKER)) and not users:
+        shutil.rmtree(dst)
+        ok(f'runner {FIX_RUNNER} removed')
+
+
+# ---- the copy the launcher uses to put things back ---------------------------------------
+
+def keep_copy():
+    """Copies installer.py and files/ to ~/.local/share/wine-for-marmoset-toolbag (for --repair)."""
+    dst = os.path.join(DATA, TAG)
+    if os.path.abspath(HERE) == os.path.abspath(dst):
+        return os.path.join(dst, 'installer.py')
+    os.makedirs(os.path.join(dst, 'files'), exist_ok=True)
+    shutil.copy2(os.path.abspath(__file__), os.path.join(dst, 'installer.py'))
+    for f in os.listdir(files_dir()):
+        shutil.copy2(os.path.join(files_dir(), f), os.path.join(dst, 'files', f))
+    return os.path.join(dst, 'installer.py')
+
+
+def repair(root, bottle):
+    """Called by the launcher before a start: puts back what Bottles may have reset. Quiet, never asks."""
+    bdir = os.path.join(root, 'bottles', bottle)
+    state_path = os.path.join(bdir, STATE)
+    if not os.path.exists(state_path) or bottle_running(bdir):
+        return
+    state = json.load(open(state_path))
+    exe = find_exe(bdir)
+    if state.get('native') and exe:
+        apply_native(bdir, exe, state)
+    yml = os.path.join(bdir, 'bottle.yml')
+    if read_yaml_value(yml, 'Runner') == FIX_RUNNER and not runner_ok(root):
+        if build_runner(root):                  # can't rebuild: go back to the plain runner
+            set_yaml_value(yml, 'Runner', state.get('runner') or BASE_RUNNER)
+    json.dump(state, open(state_path, 'w'), indent=1)
 
 
 # ---- install / uninstall -------------------------------------------------------------
@@ -389,6 +604,15 @@ def install(root, bottle):
         else:
             warn('nvidia-modprobe was not found, so the launcher can\'t create /dev/nvidia-uvm if it\'s missing.')
 
+    if exe:
+        say('\n6-7. Native file dialogs, GNOME message boxes, window fixes')
+        n = apply_native(bdir, exe, state)
+        ok(('set up' if n else 'already set up') + ': Open/Import/Save dialogs and message boxes are your desktop\'s own')
+        ok('Toolbag comes back full size after minimize, and no empty black box stays on screen')
+
+    say('\n8. Fast menus and popups (patched Wine runner)')
+    apply_runner(root, bdir, state)
+
     json.dump(state, open(state_path, 'w'), indent=1)
     say('\nDone. Start Toolbag from the menu or the dock.')
     say('After a Bottles update, run this script again if images stop opening.')
@@ -404,7 +628,11 @@ def uninstall(root, bottle):
         text = reg_set(text, key, value)
     open(system_reg, 'w', encoding='utf-8', errors='surrogateescape').write(text)
     ok('image file associations restored')
+    remove_native(bdir, state)
+    remove_runner(root, bdir, state)
     uninstall_launcher(state)
+    if os.path.isdir(os.path.join(DATA, TAG)):
+        shutil.rmtree(os.path.join(DATA, TAG))
     if os.path.exists(state_path):
         os.unlink(state_path)
     say('\nDone.')
@@ -416,8 +644,16 @@ def main():
     ap.add_argument('--bottle', help='bottle name (default: the one with toolbag.exe)')
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--yes', action='store_true', help='answer yes to questions')
+    ap.add_argument('--repair', action='store_true', help=argparse.SUPPRESS)   # used by the launcher
+    ap.add_argument('--quiet', action='store_true', help=argparse.SUPPRESS)
     a = ap.parse_args()
     ASSUME_YES = a.yes
+    global QUIET
+    QUIET = a.quiet
+    if a.repair:
+        if a.bottle:
+            repair(find_bottles_root(), a.bottle)
+        return
 
     say('Wine for Marmoset Toolbag')
     root = find_bottles_root()

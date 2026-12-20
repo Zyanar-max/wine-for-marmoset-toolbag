@@ -1,0 +1,388 @@
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index ab408e3..4a7ce8b 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -517,6 +517,7 @@ BOOL X11DRV_ProcessEvents( DWORD mask )
+         overlay_enabled = TRUE;
+ 
+     if (!data) return FALSE;
++    x11drv_check_pending_reveals();
+     if (data->current_event) mask = 0;  /* don't process nested events */
+ 
+     prev_event.type = 0;
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+index eeac1c7..4f50ef4 100644
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -477,6 +477,7 @@ static void X11DRV_client_surface_present( struct client_surface *client, HDC hd
+ 
+     client_surface_update_geometry( hwnd, surface );
+     client_surface_update_offscreen( hwnd, surface );
++    if (toplevel) x11drv_window_has_content( X11DRV_get_whole_window( toplevel ), TRUE );
+ 
+     if (!hdc) return;
+ 
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index cc3b618..08ddb9b 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -462,6 +462,17 @@ static BOOL thickframe_managed( DWORD style )
+  *
+  * Check if a given window should be managed
+  */
++static BOOL unmanaged_owned_popups(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "WINE_X11_UNMANAGED_POPUPS" );
++        enabled = !env || atoi( env ) != 0;
++    }
++    return enabled;
++}
++
+ static BOOL is_window_managed( HWND hwnd, UINT swp_flags, BOOL fullscreen )
+ {
+     DWORD style, ex_style;
+@@ -471,6 +482,14 @@ static BOOL is_window_managed( HWND hwnd, UINT swp_flags, BOOL fullscreen )
+     /* child windows are not managed */
+     style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
++    /* wine-for-marmoset-toolbag: frameless owned popups (menus, dropdowns and dialogs of apps that
++     * draw their own UI) are left to the application like on Windows: no WM placement, focus
++     * round trips or map/unmap acknowledgements that make them slow and racy.
++     * WINE_X11_UNMANAGED_POPUPS=0 turns this off. */
++    if (unmanaged_owned_popups() && (style & WS_POPUP) && !(style & WS_THICKFRAME) &&
++        (style & WS_CAPTION) != WS_CAPTION && !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_APPWINDOW) &&
++        NtUserGetWindowRelative( hwnd, GW_OWNER ))
++        return FALSE;
+     /* activated windows are managed */
+     if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
+     if (hwnd == get_active_window()) return TRUE;
+@@ -722,11 +741,16 @@ static void sync_window_region( struct x11drv_win_data *data, HRGN win_region )
+ /***********************************************************************
+  *              sync_window_opacity
+  */
++static BOOL defer_window_opacity( Window window, unsigned long opacity );
++
+ static void sync_window_opacity( Display *display, Window win, BYTE alpha, DWORD flags )
+ {
+     unsigned long opacity = 0xffffffff;
+ 
++    TRACE( "window %lx alpha %u flags %#x\n", win, alpha, (UINT)flags );
+     if (flags & LWA_ALPHA) opacity = (0xffffffff / 0xff) * alpha;
++    /* wine-for-marmoset-toolbag: a window waiting for its content stays transparent until then */
++    if (defer_window_opacity( win, opacity )) return;
+ 
+     if (opacity == 0xffffffff)
+         XDeleteProperty( display, win, x11drv_atom(_NET_WM_WINDOW_OPACITY) );
+@@ -1192,8 +1216,10 @@ static void set_style_hints( struct x11drv_win_data *data, DWORD style, DWORD ex
+      * only normal windows, and doesn't handle correctly TRANSIENT_FOR hint for
+      * dialogs owned by fullscreen windows.
+      */
++    /* wine-for-marmoset-toolbag: utility instead of dialog, so GNOME doesn't play its window
++     * open/close animation on every menu and dropdown of apps that make them owned popups */
+     if (((style & WS_POPUP) || (ex_style & WS_EX_DLGMODALFRAME)) && owner)
+-        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_DIALOG );
++        window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_UTILITY );
+     else
+         window_set_net_wm_window_type( data, XATOM__NET_WM_WINDOW_TYPE_NORMAL );
+ 
+@@ -1785,6 +1811,235 @@ static int skip_iconify(void)
+     return cached;
+ }
+ 
++
++/***********************************************************************
++ * wine-for-marmoset-toolbag: show new popups only once they have content
++ *
++ * Owned popup windows (menus, dropdowns, dialogs of apps that draw their own UI) are mapped
++ * before the application has drawn anything into them, so they appear as black boxes for
++ * 100-600 ms with D3D12/Vulkan rendering; the first presented frames are often still black
++ * too. Windows (DWM) shows them only with content. Here such a window is made fully
++ * transparent (_NET_WM_WINDOW_OPACITY 0) when it is shown, and opaque again once a few sample
++ * pixels of it are no longer black, or after a timeout at the latest.
++ * When it is hidden it becomes transparent at once, even if the WM is slow to unmap it.
++ * WINE_X11_SHOW_AFTER_CONTENT=0 turns this off.
++ */
++#define MAX_PENDING_REVEALS 32
++#define REVEAL_TIMEOUT 1500     /* ms after show at the latest (Toolbag sometimes needs over 1 s) */
++#define REVEAL_CHECK_INTERVAL 8 /* ms between two looks at the pixels */
++
++struct pending_reveal
++{
++    Window        window;
++    DWORD         deadline;
++    unsigned long opacity;  /* the opacity the application wants once it is shown */
++};
++
++static pthread_mutex_t reveal_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct pending_reveal pending_reveals[MAX_PENDING_REVEALS];
++static volatile LONG pending_reveal_count;
++static volatile LONG last_reveal_check;
++
++static BOOL show_after_content_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *env = getenv( "WINE_X11_SHOW_AFTER_CONTENT" );
++        enabled = !env || atoi( env ) != 0;
++    }
++    return enabled;
++}
++
++static void set_window_transparent( Display *display, Window window, BOOL transparent )
++{
++    TRACE( "window %lx %s\n", window, transparent ? "transparent" : "opaque" );
++    if (transparent)
++    {
++        unsigned long opacity = 0;
++        XChangeProperty( display, window, x11drv_atom(_NET_WM_WINDOW_OPACITY), XA_CARDINAL, 32,
++                         PropModeReplace, (unsigned char *)&opacity, 1 );
++    }
++    else XDeleteProperty( display, window, x11drv_atom(_NET_WM_WINDOW_OPACITY) );
++}
++
++static BOOL remove_pending_reveal( Window window, unsigned long *opacity )
++{
++    int i;
++    for (i = 0; i < MAX_PENDING_REVEALS; i++)
++    {
++        if (pending_reveals[i].window != window) continue;
++        if (opacity) *opacity = pending_reveals[i].opacity;
++        pending_reveals[i].window = 0;
++        InterlockedDecrement( &pending_reveal_count );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* the application set an opacity (layered window) while the window waits for content: keep it
++ * for later. Returns TRUE when deferred. */
++static BOOL defer_window_opacity( Window window, unsigned long opacity )
++{
++    BOOL deferred = FALSE;
++    int i;
++
++    if (!window || !pending_reveal_count) return FALSE;
++    pthread_mutex_lock( &reveal_mutex );
++    for (i = 0; i < MAX_PENDING_REVEALS; i++)
++    {
++        if (pending_reveals[i].window != window) continue;
++        pending_reveals[i].opacity = opacity;
++        deferred = TRUE;
++        break;
++    }
++    pthread_mutex_unlock( &reveal_mutex );
++    if (deferred) TRACE( "window %lx keeps waiting, opacity %#lx deferred\n", window, opacity );
++    return deferred;
++}
++
++static void add_pending_reveal( Window window )
++{
++    int i, free_slot = -1;
++
++    pthread_mutex_lock( &reveal_mutex );
++    remove_pending_reveal( window, NULL );
++    for (i = 0; i < MAX_PENDING_REVEALS; i++) if (!pending_reveals[i].window) { free_slot = i; break; }
++    if (free_slot >= 0)
++    {
++        pending_reveals[free_slot].window = window;
++        pending_reveals[free_slot].deadline = NtGetTickCount() + REVEAL_TIMEOUT;
++        pending_reveals[free_slot].opacity = 0xffffffff;
++        InterlockedIncrement( &pending_reveal_count );
++    }
++    pthread_mutex_unlock( &reveal_mutex );
++    if (free_slot < 0)  /* no room to track it: just show it */
++    {
++        set_window_transparent( gdi_display, window, FALSE );
++        XFlush( gdi_display );
++    }
++}
++
++static int reveal_error_handler( Display *display, XErrorEvent *event, void *arg )
++{
++    return 1;
++}
++
++/* TRUE when the window, as it would be shown (with its Vulkan/GL child), is drawn all over:
++ * nearly every point of an 8x8 grid is not pure black. Parts can still be black while a new
++ * swapchain or a client window of the old size covers them. */
++static BOOL window_has_drawn_content( Window window )
++{
++    Window root;
++    int x, y, i, j, black = 0;
++    unsigned int width, height, border, depth;
++    XImage *image = NULL;
++
++    X11DRV_expect_error( gdi_display, reveal_error_handler, NULL );
++    if (XGetGeometry( gdi_display, window, &root, &x, &y, &width, &height, &border, &depth ) && width > 8 && height > 8)
++        image = XGetImage( gdi_display, window, 0, 0, width, height, AllPlanes, ZPixmap );
++    if (X11DRV_check_error() || !image)
++    {
++        if (image) XDestroyImage( image );
++        return FALSE;
++    }
++    for (i = 0; i < 8; i++)
++        for (j = 0; j < 8; j++)
++            if (!(XGetPixel( image, (2 * i + 1) * width / 16, (2 * j + 1) * height / 16 ) & 0xffffff)) black++;
++    XDestroyImage( image );
++    return black <= 3;
++}
++
++/* shows the waiting windows that have been drawn by now, or that waited too long */
++void x11drv_check_pending_reveals(void)
++{
++    Window windows[MAX_PENDING_REVEALS], reveal[MAX_PENDING_REVEALS];
++    DWORD deadlines[MAX_PENDING_REVEALS], now;
++    int i, j, count = 0, nreveal = 0;
++
++    if (!pending_reveal_count) return;
++    now = NtGetTickCount();
++    if ((LONG)(now - last_reveal_check) < REVEAL_CHECK_INTERVAL) return;
++    last_reveal_check = now;
++
++    pthread_mutex_lock( &reveal_mutex );
++    for (i = 0; i < MAX_PENDING_REVEALS; i++)
++    {
++        if (!pending_reveals[i].window) continue;
++        windows[count] = pending_reveals[i].window;
++        deadlines[count++] = pending_reveals[i].deadline;
++    }
++    pthread_mutex_unlock( &reveal_mutex );
++
++    for (i = 0; i < count; i++)
++    {
++        BOOL late = (LONG)(now - deadlines[i]) >= 0;
++        if (!late && !window_has_drawn_content( windows[i] )) continue;
++        if (late) WARN( "window %lx not drawn in time, showing it\n", windows[i] );
++        else TRACE( "window %lx has been drawn, showing it\n", windows[i] );
++        reveal[nreveal++] = windows[i];
++    }
++    if (!nreveal) return;
++
++    pthread_mutex_lock( &reveal_mutex );
++    for (i = j = 0; i < nreveal; i++)
++    {
++        unsigned long opacity;
++        if (!remove_pending_reveal( reveal[i], &opacity )) continue;
++        reveal[j++] = reveal[i];
++        if (opacity == 0xffffffff) set_window_transparent( gdi_display, reveal[i], FALSE );
++        else XChangeProperty( gdi_display, reveal[i], x11drv_atom(_NET_WM_WINDOW_OPACITY), XA_CARDINAL, 32,
++                              PropModeReplace, (unsigned char *)&opacity, 1 );
++    }
++    XFlush( gdi_display );
++    pthread_mutex_unlock( &reveal_mutex );
++}
++
++/* a frame was presented to the window (Vulkan/GL): have a look at it */
++void x11drv_window_has_content( Window window, BOOL from_present )
++{
++    if (window && pending_reveal_count) x11drv_check_pending_reveals();
++}
++
++/* owned popups: menus, dropdowns, tool windows ... */
++static BOOL is_reveal_candidate( struct x11drv_win_data *data )
++{
++    DWORD style;
++
++    if (!show_after_content_enabled()) return FALSE;
++    if (!data->whole_window || data->embedded) return FALSE;
++    style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE );
++    /* layered is fine: their opacity is deferred until they are shown (defer_window_opacity) */
++    if (!(style & WS_POPUP) || (style & WS_CHILD)) return FALSE;
++    return NtUserGetWindowRelative( data->hwnd, GW_OWNER ) != 0;
++}
++
++/* called whenever the win32 side asks for a new WM_STATE */
++static void update_content_visibility( struct x11drv_win_data *data, UINT new_state )
++{
++    if (new_state == NormalState)
++    {
++        data->withdraw_retries = 0;
++        if (data->content_shown || !is_reveal_candidate( data )) return;
++        data->content_shown = 1;
++        /* same connection as the following XMapWindow, so the WM sees the opacity first */
++        set_window_transparent( data->display, data->whole_window, TRUE );
++        add_pending_reveal( data->whole_window );
++        TRACE( "window %p/%lx transparent until it has content\n", data->hwnd, data->whole_window );
++    }
++    else if (new_state == WithdrawnState && data->content_shown)
++    {
++        data->content_shown = 0;
++        if (!is_reveal_candidate( data )) return;
++        pthread_mutex_lock( &reveal_mutex );
++        remove_pending_reveal( data->whole_window, NULL );
++        pthread_mutex_unlock( &reveal_mutex );
++        /* hide it right away, the WM may take a while to unmap it */
++        set_window_transparent( data->display, data->whole_window, TRUE );
++        XFlush( data->display );
++    }
++}
++
+ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, BOOL activate )
+ {
+     UINT old_state = data->pending_state.wm_state;
+@@ -1792,6 +2047,7 @@ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, B
+ 
+     data->desired_state.wm_state = new_state;
+     data->desired_state.activate = activate;
++    if (data->whole_window && !data->state_locks && new_state != IconicState) update_content_visibility( data, new_state );
+     if (data->state_locks) return; /* win32 state is being updated, delay the change */
+     if (!data->whole_window) return; /* no window, nothing to update */
+     if (data->wm_state_serial && !data->current_state.wm_state != !data->pending_state.wm_state)
+@@ -2171,6 +2427,16 @@ void window_wm_state_notify( struct x11drv_win_data *data, unsigned long serial,
+     data->current_state.activate = data->pending_state.activate;
+     data->reparenting = 0;
+ 
++    /* wine-for-marmoset-toolbag: the WM can lose a withdraw sent right after a map (show and hide
++     * within a few ms). The window then stays on screen although it is hidden; ask again. */
++    if (value != WithdrawnState && !data->wm_state_serial && data->withdraw_retries < 3 &&
++        !(NtUserGetWindowLongW( data->hwnd, GWL_STYLE ) & WS_VISIBLE))
++    {
++        WARN( "window %p/%lx is hidden but the WM shows it, withdrawing it again\n", data->hwnd, data->whole_window );
++        data->withdraw_retries++;
++        data->desired_state.wm_state = WithdrawnState;
++    }
++
+     /* send any pending changes from the desired state */
+     window_request_desired_state( data );
+ 
+@@ -2658,6 +2924,14 @@ void detach_client_window( struct x11drv_win_data *data, Window client_window )
+ 
+     set_wine_allow_flip( client_window, 0 );
+ 
++    /* wine-for-marmoset-toolbag: a shown popup losing its Vulkan/GL window (the app dropped its
++     * swapchain, usually just before hiding it) would show an empty black box until then */
++    if (data->whole_window && data->content_shown && is_reveal_candidate( data ))
++    {
++        set_window_transparent( gdi_display, data->whole_window, TRUE );
++        add_pending_reveal( data->whole_window );
++    }
++
+     if (data->whole_window)
+     {
+         client_window_events_disable( data, client_window );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 1e3f213..1eb801d 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -700,6 +700,8 @@ struct x11drv_win_data
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
+     UINT        net_wm_state_hack : 1; /* hacking around KWin sticky fullscreen windows */
+     UINT        force_below_hack : 1; /* hacking fullscreen black window which is supposed to be order after another window */
++    UINT        content_shown : 1; /* wine-for-marmoset-toolbag: window was made visible to the WM since its last hide */
++    UINT        withdraw_retries : 2; /* wine-for-marmoset-toolbag: times a lost withdraw was requested again */
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
+@@ -725,6 +727,8 @@ extern struct x11drv_win_data *get_win_data( HWND hwnd );
+ extern void release_win_data( struct x11drv_win_data *data );
+ extern void set_window_parent( struct x11drv_win_data *data, Window parent );
+ extern Window X11DRV_get_whole_window( HWND hwnd );
++extern void x11drv_window_has_content( Window window, BOOL from_present );
++extern void x11drv_check_pending_reveals(void);
+ extern Window get_dummy_parent(void);
+ 
+ extern void set_surface_window_rects( struct window_surface *window_surface, const struct window_rects *rects );
