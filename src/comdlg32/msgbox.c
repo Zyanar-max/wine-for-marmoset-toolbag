@@ -1,8 +1,11 @@
 /*
- * GNOME message boxes for Toolbag: toolbag.exe's own imports of MessageBoxW / MessageBoxA
- * (user32) are pointed at the functions below, which show tbmsgbox.py (libadwaita) and
- * fall back to Wine's message box when that can't run. Only toolbag.exe's import table is
- * changed; every other module keeps calling user32 directly.
+ * GNOME message boxes: MessageBoxW / MessageBoxA calls are answered by tbmsgbox.py (libadwaita),
+ * with Wine's message box as the fallback when that can't run.
+ *
+ * toolbag.exe imports them normally, so only its import table is pointed at the hooks. ZBrush.exe
+ * finds its Windows functions at run time (it is packed), so there the entry points of user32's
+ * MessageBoxA/W/ExA/ExW themselves jump to the hooks; Wine's MessageBoxIndirectA/W, which those
+ * call internally, stay untouched and serve as the fallback.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -17,6 +20,7 @@ typedef int (WINAPI *msgboxa_fn)(HWND, LPCSTR, LPCSTR, UINT);
 static HINSTANCE self;
 static msgboxw_fn real_MessageBoxW;
 static msgboxa_fn real_MessageBoxA;
+static BOOL inline_hooks;   /* user32's entry points are patched: fall back through MessageBoxIndirect */
 
 static char *unix_path(const WCHAR *dos)
 {
@@ -167,10 +171,30 @@ done:
     return ret;
 }
 
+static int wine_msgboxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type, WORD lang)
+{
+    MSGBOXPARAMSW params = { sizeof(params), owner, 0, text, caption, type, NULL, 0, NULL, lang };
+    if (!inline_hooks) return real_MessageBoxW(owner, text, caption, type);
+    return MessageBoxIndirectW(&params);
+}
+
+static int wine_msgboxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type, WORD lang)
+{
+    MSGBOXPARAMSA params = { sizeof(params), owner, 0, text, caption, type, NULL, 0, NULL, lang };
+    if (!inline_hooks) return real_MessageBoxA(owner, text, caption, type);
+    return MessageBoxIndirectA(&params);
+}
+
 static int WINAPI hook_MessageBoxW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type)
 {
     int r = gnome_msgbox(owner, text, caption, type);
-    return r ? r : real_MessageBoxW(owner, text, caption, type);
+    return r ? r : wine_msgboxW(owner, text, caption, type, 0);
+}
+
+static int WINAPI hook_MessageBoxExW(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type, WORD lang)
+{
+    int r = gnome_msgbox(owner, text, caption, type);
+    return r ? r : wine_msgboxW(owner, text, caption, type, lang);
 }
 
 static WCHAR *to_wide(const char *s)
@@ -184,13 +208,32 @@ static WCHAR *to_wide(const char *s)
     return r;
 }
 
-static int WINAPI hook_MessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type)
+static int WINAPI hook_MessageBoxExA(HWND owner, LPCSTR text, LPCSTR caption, UINT type, WORD lang)
 {
     WCHAR *textW = to_wide(text), *captionW = to_wide(caption);
     int r = gnome_msgbox(owner, textW, captionW, type);
     HeapFree(GetProcessHeap(), 0, textW);
     HeapFree(GetProcessHeap(), 0, captionW);
-    return r ? r : real_MessageBoxA(owner, text, caption, type);
+    return r ? r : wine_msgboxA(owner, text, caption, type, lang);
+}
+
+static int WINAPI hook_MessageBoxA(HWND owner, LPCSTR text, LPCSTR caption, UINT type)
+{
+    return hook_MessageBoxExA(owner, text, caption, type, 0);
+}
+
+/* Makes the start of 'target' jump to 'hook': mov rax, hook; jmp rax (12 bytes). */
+static BOOL inline_hook(void *target, void *hook)
+{
+    BYTE code[12] = { 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0 };
+    DWORD old;
+    if (!target) return FALSE;
+    memcpy(code + 2, &hook, sizeof(hook));
+    if (!VirtualProtect(target, sizeof(code), PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    memcpy(target, code, sizeof(code));
+    VirtualProtect(target, sizeof(code), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof(code));
+    return TRUE;
 }
 
 /* Points toolbag.exe's imports of user32!MessageBoxW/A at the hooks. */
@@ -207,11 +250,23 @@ void install_msgbox_hooks(HINSTANCE inst)
     self = inst;
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     name = wcsrchr(exe, '\\');
-    if (lstrcmpiW(name ? name + 1 : exe, L"toolbag.exe")) return;
+    name = name ? name + 1 : exe;
     if (!user32 || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
     real_MessageBoxW = (msgboxw_fn)GetProcAddress(user32, "MessageBoxW");
     real_MessageBoxA = (msgboxa_fn)GetProcAddress(user32, "MessageBoxA");
     if (!real_MessageBoxW || !real_MessageBoxA) return;
+    if (GetEnvironmentVariableA("TBMSGBOX_DISABLE", NULL, 0) > 0) return;
+
+    if (!lstrcmpiW(name, L"zbrush.exe"))
+    {
+        inline_hooks = TRUE;
+        inline_hook((void *)real_MessageBoxW, (void *)hook_MessageBoxW);
+        inline_hook((void *)real_MessageBoxA, (void *)hook_MessageBoxA);
+        inline_hook((void *)GetProcAddress(user32, "MessageBoxExW"), (void *)hook_MessageBoxExW);
+        inline_hook((void *)GetProcAddress(user32, "MessageBoxExA"), (void *)hook_MessageBoxExA);
+        return;
+    }
+    if (lstrcmpiW(name, L"toolbag.exe")) return;
 
     nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
     dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];

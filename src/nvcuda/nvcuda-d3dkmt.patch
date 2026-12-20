@@ -1,0 +1,284 @@
+diff --git a/dlls/nvcuda/internal.c b/dlls/nvcuda/internal.c
+index 09fb7f5..9c681c4 100644
+--- a/dlls/nvcuda/internal.c
++++ b/dlls/nvcuda/internal.c
+@@ -18,8 +18,13 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#define _GNU_SOURCE
+ #include "config.h"
+ #include <dlfcn.h>
++#include <link.h>
++#include <elf.h>
++#include <limits.h>
++#include <string.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -145,6 +150,133 @@ int get_shared_resource_fd(HANDLE win32_handle)
+     return unix_fd;
+ }
+ 
++/* Wine >= 10.x (upstream D3DKMT): a D3D12 NT shared handle (heap, resource, fence) names a
++ * dxgk_shared_* server object. Opening it as a D3DKMT object gives a handle that carries the
++ * host fd winevulkan exported (OPAQUE_FD memory / timeline semaphore), which Linux CUDA imports. */
++
++/* The request number of d3dkmt_object_open differs between Wine builds (Bottles' soda adds
++ * requests before it), so it is read from the running Wine instead of the header: win32u.so's
++ * d3dkmt_object_open() stores it with "movl $N,(%rsp)" shortly before it references its
++ * "Failed to open global object" warning. NVCUDA_D3DKMT_OPEN_REQ=<n> overrides it. If it can't
++ * be found the import fails cleanly; a guessed number could run a different server request. */
++static int find_win32u_cb(struct dl_phdr_info *info, size_t size, void *data)
++{
++    const char *name = info->dlpi_name, *slash;
++    if (name && (slash = strrchr(name, '/')) && !strcmp(slash + 1, "win32u.so"))
++    {
++        snprintf(data, PATH_MAX, "%s", name);
++        return 1;
++    }
++    return 0;
++}
++
++static long file_off_to_vaddr(const Elf64_Ehdr *eh, const unsigned char *buf, size_t size, size_t off, int want_exec)
++{
++    int i;
++    for (i = 0; i < eh->e_phnum; i++)
++    {
++        const Elf64_Phdr *ph = (const Elf64_Phdr *)(buf + eh->e_phoff + i * eh->e_phentsize);
++        if ((const unsigned char *)(ph + 1) > buf + size) return -1;
++        if (ph->p_type != PT_LOAD) continue;
++        if (want_exec && !(ph->p_flags & PF_X)) continue;
++        if (off >= ph->p_offset && off < ph->p_offset + ph->p_filesz) return ph->p_vaddr + (off - ph->p_offset);
++    }
++    return -1;
++}
++
++static int detect_d3dkmt_open_req(void)
++{
++    static const char marker[] = "Failed to open global object";
++    char path[PATH_MAX] = "";
++    unsigned char *buf = NULL;
++    const Elf64_Ehdr *eh;
++    size_t size, i, str_off = 0;
++    long str_vaddr;
++    int result = -1;
++    FILE *f;
++
++    dl_iterate_phdr(find_win32u_cb, path);
++    if (!path[0] || !(f = fopen(path, "rb"))) { ERR("win32u.so not found\n"); return -1; }
++    fseek(f, 0, SEEK_END);
++    size = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if (size < sizeof(Elf64_Ehdr) || !(buf = malloc(size)) || fread(buf, 1, size, f) != size) goto done;
++    eh = (const Elf64_Ehdr *)buf;
++    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS64) goto done;
++
++    for (i = 0; i + sizeof(marker) <= size; i++)
++        if (buf[i] == 'F' && !memcmp(buf + i, marker, sizeof(marker) - 1)) { str_off = i; break; }
++    if (!str_off || (str_vaddr = file_off_to_vaddr(eh, buf, size, str_off, 0)) < 0) goto done;
++
++    for (i = 0; i + 7 <= size; i++)
++    {
++        long ip, back;
++        int32_t disp;
++        /* lea reg, [rip + disp32]: REX.W 8d modrm(00 reg 101) */
++        if ((buf[i] & 0xf8) != 0x48 || buf[i + 1] != 0x8d || (buf[i + 2] & 0xc7) != 0x05) continue;
++        if ((ip = file_off_to_vaddr(eh, buf, size, i + 7, 1)) < 0) continue;
++        memcpy(&disp, buf + i + 3, 4);
++        if (ip + disp != str_vaddr) continue;
++        /* nearest preceding "movl $imm32,(%rsp)" (c7 04 24 imm32) */
++        for (back = (long)i - 7; back >= 0 && back > (long)i - 0x400; back--)
++        {
++            uint32_t imm;
++            if (buf[back] != 0xc7 || buf[back + 1] != 0x04 || buf[back + 2] != 0x24) continue;
++            memcpy(&imm, buf + back + 3, 4);
++            if (imm > 0 && imm < 4096) { result = imm; break; }
++        }
++        break;
++    }
++
++done:
++    if (result < 0) ERR("d3dkmt_object_open request number not found in %s\n", path);
++    else TRACE("d3dkmt_object_open is request %d in %s (header says %d)\n", result, path, REQ_d3dkmt_object_open);
++    free(buf);
++    fclose(f);
++    return result;
++}
++
++int get_d3dkmt_shared_fd(HANDLE shared, unsigned int type)
++{
++    static int open_req = -2;
++    obj_handle_t local = 0;
++    NTSTATUS status;
++    int fd = -1;
++
++    if (open_req == -2)
++    {
++        const char *env = getenv("NVCUDA_D3DKMT_OPEN_REQ");
++        open_req = (env && *env) ? atoi(env) : detect_d3dkmt_open_req();
++    }
++    if (open_req <= 0) return -1;
++
++    SERVER_START_REQ( d3dkmt_object_open )
++    {
++        __req.u.req.request_header.req = open_req;
++        req->type = type;
++        req->global = 0;
++        req->handle = wine_server_obj_handle( shared );
++        status = wine_server_call( req );
++        local = reply->handle;
++    }
++    SERVER_END_REQ;
++    if (status)
++    {
++        ERR("d3dkmt_object_open(%p, type %u) failed: %#x\n", shared, type, status);
++        return -1;
++    }
++
++    status = wine_server_handle_to_fd(wine_server_ptr_handle(local), GENERIC_ALL, &fd, NULL);
++    NtClose(wine_server_ptr_handle(local));
++    if (status || fd < 0)
++    {
++        ERR("no host fd for D3DKMT object of %p (type %u, handle %#x): %#x\n", shared, type, local, status);
++        return -1;
++    }
++    TRACE("shared %p type %u -> fd %d\n", shared, type, fd);
++    return fd;
++}
++
+ static const CUuuid UUID_Relay1                     = {{0x6B, 0xD5, 0xFB, 0x6C, 0x5B, 0xF4, 0xE7, 0x4A,
+                                                         0x89, 0x87, 0xD9, 0x39, 0x12, 0xFD, 0x9D, 0xF9}};
+                                                     // {6bd5fb6c-5bf4-e74a-8987-d93912fd9df9}
+diff --git a/dlls/nvcuda/nvcuda.c b/dlls/nvcuda/nvcuda.c
+index e0ad82d..e37e909 100644
+--- a/dlls/nvcuda/nvcuda.c
++++ b/dlls/nvcuda/nvcuda.c
+@@ -4426,6 +4426,15 @@ CUresult WINAPI wine_cuImportExternalMemory(void *extMem_out, const CUDA_EXTERNA
+             handle = get_shared_resource_kmt_handle(linuxHandleDesc.handle.win32.handle);
+             linuxHandleDesc.handle.fd = get_shared_resource_fd(handle);
+             linuxHandleDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
++            break;
++        case CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP:
++        case CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE:
++            TRACE("D3D12 %s %p, size %llu, flags %#x\n",
++                  linuxHandleDesc.type == CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP ? "heap" : "resource",
++                  linuxHandleDesc.handle.win32.handle, (unsigned long long)linuxHandleDesc.size, linuxHandleDesc.flags);
++            linuxHandleDesc.handle.fd = get_d3dkmt_shared_fd(linuxHandleDesc.handle.win32.handle, WINE_D3DKMT_RESOURCE);
++            linuxHandleDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
++            break;
+         default:
+             break;
+     }
+@@ -4461,8 +4470,32 @@ static pthread_mutex_t semMutex = PTHREAD_MUTEX_INITIALIZER;
+ static int semCounter = 0;
+ static CUexternalSemaphore semList[4] = {0};
+ 
++/* Upstream destroys the 4th-oldest imported semaphore on every import (a leak workaround for
++ * one game). Programs that destroy their own semaphores (Marmoset Toolbag) then hit a double
++ * free in libcuda, so it is opt-in: NVCUDA_SEMAPHORE_RING=1. Explicitly destroyed semaphores
++ * are always dropped from the list. */
++static int semaphore_ring_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        const char *e = getenv("NVCUDA_SEMAPHORE_RING");
++        cached = e && *e && *e != '0';
++    }
++    return cached;
++}
++
++static void semaphoreForget(CUexternalSemaphore extSem)
++{
++    int i;
++    pthread_mutex_lock(&semMutex);
++    for (i = 0; i < 4; i++) if (semList[i] == extSem) semList[i] = NULL;
++    pthread_mutex_unlock(&semMutex);
++}
++
+ static void semaphoreHandling(CUexternalSemaphore *extSem_out)
+ {
++    if (!semaphore_ring_enabled()) return;
+     pthread_mutex_lock(&semMutex);
+     if(semCounter >= 4) semCounter = 0;
+     if(semList[semCounter])
+@@ -4504,6 +4537,11 @@ CUresult WINAPI wine_cuImportExternalSemaphore(CUexternalSemaphore *extSem_out,
+             linuxHandleDesc.handle.fd = get_shared_resource_fd(linuxHandleDesc.handle.win32.handle);
+             linuxHandleDesc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD;
+             break;
++        case CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE:
++            /* winevulkan shares D3D12 fences as host timeline semaphores */
++            linuxHandleDesc.handle.fd = get_d3dkmt_shared_fd(linuxHandleDesc.handle.win32.handle, WINE_D3DKMT_SYNC);
++            linuxHandleDesc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD;
++            break;
+         default:
+             break;
+     }
+@@ -4519,10 +4557,33 @@ CUresult WINAPI wine_cuImportExternalSemaphore(CUexternalSemaphore *extSem_out,
+     return ret;
+ }
+ 
++/* CUDA_EXTERNAL_SEMAPHORE_{SIGNAL,WAIT}_PARAMS: 144 bytes, params.fence.value first */
++#define SEM_PARAMS_SIZE 144
++static unsigned long long sem_value(const void *params, unsigned int i)
++{
++    return params ? *(const unsigned long long *)((const char *)params + i * SEM_PARAMS_SIZE) : 0;
++}
++
++static int interop_sync(void)
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        const char *e = getenv("NVCUDA_INTEROP_SYNC");
++        cached = e && *e && *e != '0';
++        if (cached) FIXME("NVCUDA_INTEROP_SYNC: CPU waits for CUDA after every external semaphore signal\n");
++    }
++    return cached;
++}
++
+ CUresult WINAPI wine_cuSignalExternalSemaphoresAsync(const CUexternalSemaphore *extSemArray, const void *paramsArray, unsigned int numExtSems, CUstream stream)
+ {
+-    TRACE("(%p, %p, %u, %p)\n", extSemArray, paramsArray, numExtSems, stream);
+-    return pcuSignalExternalSemaphoresAsync(extSemArray, paramsArray, numExtSems, stream);
++    CUresult ret;
++    TRACE("(%p, %p, %u, %p) sem %p value %llu\n", extSemArray, paramsArray, numExtSems, stream,
++          numExtSems ? extSemArray[0] : NULL, sem_value(paramsArray, 0));
++    ret = pcuSignalExternalSemaphoresAsync(extSemArray, paramsArray, numExtSems, stream);
++    if (!ret && interop_sync()) pcuStreamSynchronize(stream);
++    return ret;
+ }
+ 
+ CUresult WINAPI wine_cuSignalExternalSemaphoresAsync_ptsz(const CUexternalSemaphore *extSemArray, const void *paramsArray, unsigned int numExtSems, CUstream stream)
+@@ -4533,7 +4594,8 @@ CUresult WINAPI wine_cuSignalExternalSemaphoresAsync_ptsz(const CUexternalSemaph
+ 
+ CUresult WINAPI wine_cuWaitExternalSemaphoresAsync(const CUexternalSemaphore *extSemArray, const void *paramsArray, unsigned int numExtSems, CUstream stream)
+ {
+-    TRACE("(%p, %p, %u, %p)\n", extSemArray, paramsArray, numExtSems, stream);
++    TRACE("(%p, %p, %u, %p) sem %p value %llu\n", extSemArray, paramsArray, numExtSems, stream,
++          numExtSems ? extSemArray[0] : NULL, sem_value(paramsArray, 0));
+     return pcuWaitExternalSemaphoresAsync(extSemArray, paramsArray, numExtSems, stream);
+ }
+ 
+@@ -4546,6 +4608,7 @@ CUresult WINAPI wine_cuWaitExternalSemaphoresAsync_ptsz(const CUexternalSemaphor
+ CUresult WINAPI wine_cuDestroyExternalSemaphore(CUexternalSemaphore extSem)
+ {
+     TRACE("(%p)\n", extSem);
++    semaphoreForget(extSem);
+     return pcuDestroyExternalSemaphore(extSem);
+ }
+ 
+diff --git a/dlls/nvcuda/nvcuda.h b/dlls/nvcuda/nvcuda.h
+index fd24aca..57b1f8b 100644
+--- a/dlls/nvcuda/nvcuda.h
++++ b/dlls/nvcuda/nvcuda.h
+@@ -28,5 +28,8 @@ void __attribute((visibility("hidden"))) cuda_process_tls_callbacks(DWORD reason
+ CUresult __attribute((visibility("hidden"))) cuda_get_table(const void **table, const CUuuid *uuid, const void *orig_table, CUresult orig_result);
+ int __attribute((visibility("hidden"))) get_shared_resource_fd(HANDLE win32_handle);
+ HANDLE __attribute((visibility("hidden"))) get_shared_resource_kmt_handle(HANDLE shared_resource);
++#define WINE_D3DKMT_SYNC     5   /* enum d3dkmt_type in wine/server_protocol.h */
++#define WINE_D3DKMT_RESOURCE 6
++int __attribute((visibility("hidden"))) get_d3dkmt_shared_fd(HANDLE shared, unsigned int type);
+ 
+ #endif

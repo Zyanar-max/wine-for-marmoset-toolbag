@@ -10,6 +10,7 @@
 #   6. Native GNOME/KDE file dialogs (Open, Import, Save...) instead of Wine's Windows 95 ones.
 #   7. GNOME message boxes, full size after minimize, no black box left on screen.
 #   8. Fast menus and popups without black flashes (patched Wine runner, soda-11.0-10 only).
+#   9. GPU denoising (NVIDIA OptiX) works: CUDA and OptiX bridges in that runner (NVIDIA only).
 #
 # Run it again after a Bottles update: Bottles sometimes resets the bottle's file associations.
 # Undo: sh install.sh --uninstall
@@ -39,6 +40,13 @@ FIX_RUNNER = 'soda-11.0-10-toolbag'
 WINEX11 = 'lib/wine/x86_64-unix/winex11.so'
 WINEX11_BASE_SHA256 = '8e52ca306af5b2a7de6567dd5258b8c9a1890565d5a4f30f80e9ecdf1351c4ff'
 RUNNER_MARKER = '.' + 'wine-for-marmoset-toolbag'
+
+# 9: CUDA + OptiX bridges (files/ name -> place in the runner copy); fake DLLs also in system32
+GPU_RUNNER_FILES = (('nvcuda.dll', 'lib/wine/x86_64-windows/nvcuda.dll'),
+                    ('nvoptix.dll', 'lib/wine/x86_64-windows/nvoptix.dll'),
+                    ('nvcuda.dll.so', 'lib/wine/x86_64-unix/nvcuda.dll.so'),
+                    ('nvoptix.dll.so', 'lib/wine/x86_64-unix/nvoptix.dll.so'))
+GPU_SYSTEM32_FILES = ('nvcuda.dll', 'nvoptix.dll')
 
 OPEN_CMD = '"C:\\windows\\system32\\winebrowser.exe" "%1"'
 # Wine's own image classes: their "open" points to Internet Explorer
@@ -466,8 +474,14 @@ def set_yaml_value(path, key, value):
 
 def runner_ok(root):
     dst = os.path.join(root, 'runners', FIX_RUNNER)
-    return (os.path.exists(os.path.join(dst, RUNNER_MARKER)) and
-            sha256(os.path.join(dst, WINEX11)) == sha256(os.path.join(files_dir(), 'winex11.so')))
+    if not (os.path.exists(os.path.join(dst, RUNNER_MARKER)) and
+            sha256(os.path.join(dst, WINEX11)) == sha256(os.path.join(files_dir(), 'winex11.so'))):
+        return False
+    for name, rel in GPU_RUNNER_FILES:
+        p = os.path.join(dst, rel)
+        if not os.path.exists(p) or sha256(p) != sha256(os.path.join(files_dir(), name)):
+            return False
+    return True
 
 
 def build_runner(root):
@@ -487,6 +501,11 @@ def build_runner(root):
     p = os.path.join(dst, WINEX11)
     os.unlink(p)                                  # break the hard link before writing
     shutil.copy2(os.path.join(files_dir(), 'winex11.so'), p)
+    for name, rel in GPU_RUNNER_FILES:            # 9: CUDA + OptiX bridges
+        p = os.path.join(dst, rel)
+        if os.path.lexists(p):
+            os.unlink(p)                          # soda's nvcuda.dll is a hard link to an empty stub
+        shutil.copy2(os.path.join(files_dir(), name), p)
     open(os.path.join(dst, RUNNER_MARKER), 'w').write('made by wine-for-marmoset-toolbag; safe to delete with '
                                                        'sh install.sh --uninstall\n')
     return None
@@ -523,6 +542,56 @@ def remove_runner(root, bdir, state):
         ok(f'runner {FIX_RUNNER} removed')
 
 
+# ---- 9: GPU denoising (CUDA + OptiX bridges) ----------------------------------------------
+
+def has_nvidia():
+    return os.path.exists('/proc/driver/nvidia/version')
+
+
+def apply_gpu(root, bdir, state):
+    """Fix 9. Needs NVIDIA and the bottle on the runner copy (which carries the bridges).
+    Returns True if it is in place."""
+    if not has_nvidia():
+        return False
+    if read_yaml_value(os.path.join(bdir, 'bottle.yml'), 'Runner') != FIX_RUNNER or not runner_ok(root):
+        return False
+    sys32 = os.path.join(bdir, 'drive_c', 'windows', 'system32')
+    for f in GPU_SYSTEM32_FILES:
+        copy_if_changed(os.path.join(files_dir(), f), os.path.join(sys32, f))
+    st = state.setdefault('gpu', {'old': {}})
+    path = os.path.join(bdir, 'user.reg')
+    text = open(path, encoding='utf-8', errors='surrogateescape').read()
+    # soda's wine.inf disables nvcuda for every program; turn it on for toolbag.exe only
+    cur = reg_get(text, OVERRIDE_KEY, 'nvcuda')
+    if cur != reg_str('builtin'):
+        if not os.path.exists(path + '.bak-' + TAG):
+            shutil.copy2(path, path + '.bak-' + TAG)
+        st['old'].setdefault('nvcuda', cur)
+        text = reg_set(text, OVERRIDE_KEY, reg_str('builtin'), 'nvcuda')
+        open(path, 'w', encoding='utf-8', errors='surrogateescape').write(text)
+    return True
+
+
+def remove_gpu(root, bdir, state):
+    st = state.get('gpu')
+    if not st:
+        return
+    sys32 = os.path.join(bdir, 'drive_c', 'windows', 'system32')
+    stub = os.path.join(root, 'runners', BASE_RUNNER, 'lib', 'wine', 'x86_64-windows', 'nvcuda.dll')
+    if os.path.exists(stub):
+        copy_if_changed(stub, os.path.join(sys32, 'nvcuda.dll'))     # Wine's own placeholder again
+    elif os.path.exists(os.path.join(sys32, 'nvcuda.dll')):
+        os.unlink(os.path.join(sys32, 'nvcuda.dll'))
+    if os.path.exists(os.path.join(sys32, 'nvoptix.dll')):
+        os.unlink(os.path.join(sys32, 'nvoptix.dll'))
+    path = os.path.join(bdir, 'user.reg')
+    text = open(path, encoding='utf-8', errors='surrogateescape').read()
+    text = reg_set(text, OVERRIDE_KEY, st.get('old', {}).get('nvcuda'), 'nvcuda')
+    open(path, 'w', encoding='utf-8', errors='surrogateescape').write(text)
+    state.pop('gpu', None)
+    ok('GPU denoising bridges removed')
+
+
 # ---- the copy the launcher uses to put things back ---------------------------------------
 
 def keep_copy():
@@ -551,6 +620,8 @@ def repair(root, bottle):
     if read_yaml_value(yml, 'Runner') == FIX_RUNNER and not runner_ok(root):
         if build_runner(root):                  # can't rebuild: go back to the plain runner
             set_yaml_value(yml, 'Runner', state.get('runner') or BASE_RUNNER)
+    if state.get('gpu'):
+        apply_gpu(root, bdir, state)
     json.dump(state, open(state_path, 'w'), indent=1)
 
 
@@ -613,6 +684,15 @@ def install(root, bottle):
     say('\n8. Fast menus and popups (patched Wine runner)')
     apply_runner(root, bdir, state)
 
+    say('\n9. GPU denoising (NVIDIA OptiX)')
+    if not has_nvidia():
+        ok('no NVIDIA driver: nothing to do (OptiX is NVIDIA only; CPU denoising works as before)')
+    elif apply_gpu(root, bdir, state):
+        ok('Toolbag can use the GPU denoiser: CUDA and OptiX bridges in ' + FIX_RUNNER +
+           ' (source in src/nvcuda, src/nvoptix)')
+    else:
+        warn(f'needs the runner {FIX_RUNNER} from step 8, skipped. CPU denoising still works.')
+
     json.dump(state, open(state_path, 'w'), indent=1)
     say('\nDone. Start Toolbag from the menu or the dock.')
     say('After a Bottles update, run this script again if images stop opening.')
@@ -629,6 +709,7 @@ def uninstall(root, bottle):
     open(system_reg, 'w', encoding='utf-8', errors='surrogateescape').write(text)
     ok('image file associations restored')
     remove_native(bdir, state)
+    remove_gpu(root, bdir, state)
     remove_runner(root, bdir, state)
     uninstall_launcher(state)
     if os.path.isdir(os.path.join(DATA, TAG)):
