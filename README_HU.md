@@ -16,6 +16,7 @@ Javítások ahhoz, hogy a **Marmoset Toolbag** Linuxon, **Bottles**-ben rendesen
 | 6 | A megnyitás, az importálás és a mentés a Wine régi, Windows 95-ös fájlablakát használja | Az asztalod saját fájlválasztója (GNOME, KDE, ...) |
 | 7 | Az üzenetablakok („mented kilépés előtt?”) windowsosak; minimalizálás után a Toolbag kicsiként, a sarokba ragadva jön vissza; néha egy üres fekete doboz a képernyőn marad | GNOME-os üzenetablakok a Toolbag közepén; a Toolbag teljes méretben jön vissza; a fekete doboz eltűnik |
 | 8 | A menük és felugró ablakok lassúak, feketén villannak és a helyükre ugranak | Csak kirajzolva jelennek meg, a GNOME ablakanimációja nélkül (javított Wine runner) |
+| 9 | „GPU denoising is not supported on this machine” (NVIDIA) | Működik a GPU-s zajszűrés: CUDA- és OptiX-híd a javított runnerben |
 
 ## Ami kell hozzá
 
@@ -91,10 +92,35 @@ csinálja ezt meg, ha a bottle a változatlan soda-11.0-10 runnert használja (s
 Ami marad: a Toolbagnek magának 0,1-0,4 mp kell (ritkán 1 mp felett) egy új menü kirajzolásához. Ilyenkor
 a menü egyszerűen kicsit később jelenik meg.
 
+### GPU-s zajszűrés (NVIDIA)
+
+A Toolbag GPU-s zajszűrője az NVIDIA OptiX. Ehhez az NVIDIA driver két Windows-os DLL-je kell: az
+`nvcuda.dll` (CUDA) és az `nvoptix.dll`. A Wine-ban egyik sincs: az `nvcuda.dll`-je egy üres
+helyettesítő, alapból kikapcsolva, ezért a Toolbag azt írja: *GPU denoising is not supported on this
+machine*.
+
+A 8. javítás runner-másolatában most két híd van a Linux-os driver saját könyvtáraihoz
+(`libcuda.so.1`, `libnvoptix.so.1`, ezek minden NVIDIA driverben és a Flatpak NVIDIA runtime-ban is
+megvannak):
+
+- **nvcuda**: [SveSop/nvcuda](https://github.com/SveSop/nvcuda) (a Wine Stagingből, LGPL) egy javítással:
+  a Toolbag DirectX 12-es képeket és fence-eket ad át a CUDA-nak, és a javítás ezeket a CUDA által
+  értett Linux-os leírókká alakítja (a Wine D3DKMT-objektumain keresztül). Kikapcsolja az eredeti
+  nvcuda egy automatikus szemafor-takarítását is, ami miatt a Toolbag összeomlott, ha GPU és CPU
+  zajszűrés között váltottál.
+- **nvoptix**: ehhez a csomaghoz készült. Átadja a Toolbagnek a driver OptiX-ét, és megtalálja az
+  OptiX zajszűrő adatfájlját (`nvoptix.bin`) a Bottles sandboxában, ahol nem a szokásos helyen van.
+
+A CUDA csak a `toolbag.exe`-nek van bekapcsolva. NVIDIA driver nélkül ez a lépés nem csinál semmit.
+
+A GPU-t a sugárkövetett nézet terheli: kameramozgatás közben 90-100%-on dolgozik, a zajszűrő kb.
+20-50 képkockát kap másodpercenként (RTX 3090, 4K kijelző). Kicsit lassabbnak érződhet, mint
+Windowson, ez mozgás közben erősebb elmosódásként látszik. Amikor a kamera megáll, a kép tiszta.
+
 ### Az indító visszaállítja a beállításokat
 
 A Bottles néha visszaállít egy bottle-t (például egy frissítés után). Az indító minden indítás előtt
-ellenőrzi a 6-8. javítás beállításait, és visszateszi, ami hiányzik. Ez kb. 0,1 mp. Ehhez a telepítő
+ellenőrzi a 6-9. javítás beállításait, és visszateszi, ami hiányzik. Ez kb. 0,1 mp. Ehhez a telepítő
 egy másolatát használja a `~/.local/share/wine-for-marmoset-toolbag` mappában.
 
 ### A Toolbag újraindítás után nem indul el (NVIDIA)
@@ -125,7 +151,7 @@ Ha a sugárkövetéses nézetablak lassú, a Toolbag beállításaiban emeld meg
 sh install.sh --uninstall
 ```
 
-Visszaállítja a képek régi társításait, a fájlablak-beállításokat, a runnert és a menübejegyzéseidet,
+Visszaállítja a képek régi társításait, a fájlablak- és CUDA-beállításokat, a runnert és a menübejegyzéseidet,
 és törli a hozzáadott fájlokat, a runner másolatát, az indítót és az ikont.
 
 ## Mit változtat
@@ -142,7 +168,10 @@ Visszaállítja a képek régi társításait, a fájlablak-beállításokat, a 
 - `user.reg` (mentés: `user.reg.bak-wine-for-marmoset-toolbag`): `comdlg32` = `native,builtin`, csak a
   toolbag.exe-nek (`AppDefaults\toolbag.exe\DllOverrides`).
 - A `soda-11.0-10-toolbag` runner a Bottles runners mappájában, és a bottle `bottle.yml` fájljában a
-  `Runner:` sor.
+  `Runner:` sor. Ebben van az `nvcuda.dll` és az `nvoptix.dll` (`lib/wine/x86_64-windows`), valamint az
+  `nvcuda.dll.so` és az `nvoptix.dll.so` (`lib/wine/x86_64-unix`) is.
+- NVIDIA-val: `nvcuda.dll` és `nvoptix.dll` a bottle `system32` mappájában (Wine-helyettesítők, ezek
+  töltik be a hidakat), és `user.reg`: `nvcuda` = `builtin`, csak a toolbag.exe-nek.
 - `~/.local/share/wine-for-marmoset-toolbag`: a telepítő egy másolata, ezzel állítja vissza az indító a
   beállításokat.
 - A régi értékek az eltávolításhoz a bottle mappájában, a `.wine-for-marmoset-toolbag.json` fájlban maradnak meg.
@@ -151,7 +180,10 @@ Egy-egy rész kikapcsolásához add hozzá a változót a Bottlesben (bottle →
 Variables): `TBFILEDLG_DISABLE=1` (fájlablakok), `TBMSGBOX_DISABLE=1` (üzenetablakok),
 `TBWMFIX_DISABLE=1` (minimalizálás és fekete doboz), `WINE_X11_UNMANAGED_POPUPS=0` és
 `WINE_X11_SHOW_AFTER_CONTENT=0` (menük). A sima runnerhez a bottle beállításaiban válaszd a
-soda-11.0-10-et.
+soda-11.0-10-et (ez a GPU-s zajszűrést is kikapcsolja).
+
+A CUDA- és OptiX-híd forrása az `src/nvcuda` és az `src/nvoptix` mappában van, a fordítás lépései az
+`src/README.md`-ben. Hibakereső kimenet: `WINEDEBUG=trace+nvcuda,trace+nvoptix`.
 
 ## Tesztgép
 
@@ -182,6 +214,8 @@ Rendereléskor a Toolbag teljesen kihasználja a videókártyát (100%-os terhel
 
 - Egyszerre csak egy Toolbag futhat, és ez csak akkor van védve, ha az indítón keresztül indítod (lásd *Egyszerre csak egy Toolbag*).
 - A Toolbag csak azokat a mappákat látja, amelyekhez a Bottlesnek van hozzáférése (továbbiakat a Flatseallel adhatsz hozzá).
-- A menüjavításokhoz a soda-11.0-10 runner kell. Más runnerrel az 1-7. javítás továbbra is működik.
+- A menüjavításokhoz és a GPU-s zajszűréshez a soda-11.0-10 runner kell. Más runnerrel az 1-7. javítás
+  továbbra is működik.
+- A GPU-s zajszűrés csak NVIDIA-n működik (OptiX). Más GPU-n használd a CPU-s zajszűrést.
 - A Toolbag File menüjében az utolsó sor (Quit) le van vágva, és görgetősáv jelenik meg. Ez a
   javítások előtt is így volt.

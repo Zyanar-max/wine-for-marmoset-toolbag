@@ -16,6 +16,7 @@ Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag 
 | 6 | Open, Import and Save use Wine's old Windows 95 style file dialog | Your desktop's own file chooser (GNOME, KDE, ...) |
 | 7 | Message boxes ("save before quitting?") look like Windows; after a minimize Toolbag comes back small, stuck in the corner; sometimes an empty black box stays on screen | GNOME message boxes centered on Toolbag; Toolbag comes back full size; the black box is removed |
 | 8 | Menus and popups are slow, flash black and jump into place | They appear only once drawn, without GNOME's window animation (patched Wine runner) |
+| 9 | "GPU denoising is not supported on this machine" (NVIDIA) | GPU denoising works: CUDA and OptiX bridges in the patched runner |
 
 ## Requirements
 
@@ -89,10 +90,32 @@ the bottle uses the unchanged soda-11.0-10 runner (checked by sha256).
 What's left: Toolbag itself needs 0.1-0.4 s (rarely over 1 s) to draw a new menu. The menu then simply
 appears a little later.
 
+### GPU denoising (NVIDIA)
+
+Toolbag's GPU denoiser is NVIDIA OptiX. It needs two Windows DLLs from the NVIDIA driver, `nvcuda.dll`
+(CUDA) and `nvoptix.dll`. Wine has neither: its `nvcuda.dll` is an empty placeholder, switched off by
+default, so Toolbag says *GPU denoising is not supported on this machine*.
+
+The runner copy from fix 8 now carries two bridges to the Linux driver's own libraries
+(`libcuda.so.1`, `libnvoptix.so.1`, part of every NVIDIA driver and of the Flatpak NVIDIA runtime):
+
+- **nvcuda**: [SveSop/nvcuda](https://github.com/SveSop/nvcuda) (from Wine Staging, LGPL) with a patch:
+  Toolbag hands DirectX 12 images and fences to CUDA, and the patch turns them into the Linux handles
+  CUDA understands (through Wine's D3DKMT objects). It also drops an automatic semaphore cleanup of
+  upstream nvcuda that crashed Toolbag when switching between GPU and CPU denoising.
+- **nvoptix**: written for this package. It hands Toolbag the driver's OptiX and finds OptiX's
+  denoiser data (`nvoptix.bin`) inside the Bottles sandbox, where it isn't at the usual place.
+
+CUDA is turned on for `toolbag.exe` only. Without an NVIDIA driver this step does nothing.
+
+The GPU is busy with the ray-traced viewport: while you move the camera it runs at 90-100%, and the
+denoiser gets about 20-50 frames a second (RTX 3090, 4K screen). It can feel a little slower than on
+Windows, which shows up as more smearing while moving; when the camera stops, the image is clean.
+
 ### The launcher puts things back
 
 Bottles sometimes resets a bottle (for example after an update). Before every start, the launcher
-checks the settings of fixes 6-8 and puts back what's missing. This takes about 0.1 s. It uses a copy
+checks the settings of fixes 6-9 and puts back what's missing. This takes about 0.1 s. It uses a copy
 of the installer in `~/.local/share/wine-for-marmoset-toolbag`.
 
 ### Toolbag won't start after a reboot (NVIDIA)
@@ -123,8 +146,8 @@ If the ray-traced viewport is slow, raise the ray tracing memory budget in Toolb
 sh install.sh --uninstall
 ```
 
-This restores the old image file associations, the file dialog settings, the runner and your menu
-entries, and removes the added files, the runner copy, the launcher and the icon.
+This restores the old image file associations, the file dialog and CUDA settings, the runner and your
+menu entries, and removes the added files, the runner copy, the launcher and the icon.
 
 ## What it changes
 
@@ -140,7 +163,10 @@ entries, and removes the added files, the runner copy, the launcher and the icon
 - `user.reg` (backup: `user.reg.bak-wine-for-marmoset-toolbag`): `comdlg32` = `native,builtin` for
   toolbag.exe only (`AppDefaults\toolbag.exe\DllOverrides`).
 - The runner `soda-11.0-10-toolbag` in Bottles' runners folder, and `Runner:` in the bottle's
-  `bottle.yml`.
+  `bottle.yml`. It also holds `nvcuda.dll` and `nvoptix.dll` (`lib/wine/x86_64-windows`) and
+  `nvcuda.dll.so`, `nvoptix.dll.so` (`lib/wine/x86_64-unix`).
+- With NVIDIA: `nvcuda.dll` and `nvoptix.dll` in the bottle's `system32` (Wine placeholders that load
+  the bridges), and `user.reg`: `nvcuda` = `builtin` for toolbag.exe only.
 - `~/.local/share/wine-for-marmoset-toolbag`: a copy of the installer that the launcher uses to put
   things back.
 - The old values are kept in `.wine-for-marmoset-toolbag.json` in the bottle folder, for the uninstall.
@@ -148,7 +174,11 @@ entries, and removes the added files, the runner copy, the launcher and the icon
 To turn a single part off, add the variable in Bottles (bottle → Settings → Environment Variables):
 `TBFILEDLG_DISABLE=1` (file dialogs), `TBMSGBOX_DISABLE=1` (message boxes), `TBWMFIX_DISABLE=1`
 (minimize and black box fixes), `WINE_X11_UNMANAGED_POPUPS=0` and `WINE_X11_SHOW_AFTER_CONTENT=0`
-(menu fixes). To go back to the normal runner, choose soda-11.0-10 in the bottle's settings.
+(menu fixes). To go back to the normal runner, choose soda-11.0-10 in the bottle's settings (this also
+turns GPU denoising off).
+
+The source of the CUDA and OptiX bridges is in `src/nvcuda` and `src/nvoptix`, with the build steps in
+`src/README.md`. Debug output: `WINEDEBUG=trace+nvcuda,trace+nvoptix`.
 
 ## Tested on
 
@@ -179,6 +209,8 @@ Renders use the GPU fully (100% load; a test scene used about 11 of the 24 GB VR
 
 - Only one Toolbag at a time, and only if you start it through the launcher (see *Start Toolbag only once*).
 - Toolbag only sees folders that Bottles has access to (use Flatseal to add more).
-- The menu fixes need the soda-11.0-10 runner. With another runner, fixes 1-7 still work.
+- The menu fixes and GPU denoising need the soda-11.0-10 runner. With another runner, fixes 1-7 still
+  work.
+- GPU denoising is NVIDIA only (OptiX). On other GPUs, use CPU denoising.
 - In Toolbag's File menu the last row (Quit) is cut off and a scroll bar appears. That was so before
   these fixes too.
