@@ -5,6 +5,11 @@ Javítások ahhoz, hogy a **Marmoset Toolbag** Linuxon, **Bottles**-ben rendesen
 > **Ezt a saját gépemre készítettem, és úgy osztom meg, ahogy van. Támogatást nem adok hozzá, kérlek, ne keress meg vele.** Ha nálad nem működik, a `sh install.sh --uninstall` mindent visszaállít. Csak saját felelősségre használd.
 >
 > Vibe coding, [Claude](https://claude.com/claude-code)-dal (Claude Code) készült.
+>
+> Ez nem hivatalos projekt: nem a Marmoset LLC készítette, nem hagyta jóvá és nem támogatja. A Marmoset
+> Toolbag a Marmoset LLC védjegye, az NVIDIA, a CUDA és az OptiX az NVIDIA Corporation védjegyei; a
+> nevek csak azt jelzik, mivel működik. A csomag nem tartalmaz Toolbag- vagy NVIDIA-driverfájlt, és
+> egyiknek a fájljait sem módosítja; saját Toolbag-licenc kell hozzá.
 
 | # | Probléma | Megoldás |
 |---|----------|----------|
@@ -219,3 +224,22 @@ Rendereléskor a Toolbag teljesen kihasználja a videókártyát (100%-os terhel
 - A GPU-s zajszűrés csak NVIDIA-n működik (OptiX). Más GPU-n használd a CPU-s zajszűrést.
 - A Toolbag File menüjében az utolsó sor (Quit) le van vágva, és görgetősáv jelenik meg. Ez a
   javítások előtt is így volt.
+
+## Licenc
+
+A szkriptek és az ehhez a csomaghoz írt kód (`installer.py`, `install.sh`, `files/launch.sh`,
+`files/*.py`, `src/comdlg32`, `src/zbfiledlg`, `src/nvoptix` és a belőlük fordított DLL-ek) MIT-licencűek,
+lásd [LICENSE](LICENSE).
+
+Két fájl a Wine-ból készül, ezek a **GNU Lesser General Public License 2.1 vagy újabb** alatt vannak,
+lásd [COPYING.LGPL](COPYING.LGPL):
+
+- `files/winex11.so`: a Wine X11-drivere a [ValveSoftware/wine](https://github.com/ValveSoftware/wine)
+  `0509a0b64a4852741364c95bcdc67ae8f74ef11d` commitjából, a `src/winex11/winex11-toolbag.patch` javítással.
+- `files/nvcuda.dll`, `files/nvcuda.dll.so`: [SveSop/nvcuda](https://github.com/SveSop/nvcuda) (a Wine
+  Stagingből) `86bd2deff92e5e8f52e70d3e019f80e50db3558c` commit, a `src/nvcuda/nvcuda-d3dkmt.patch`
+  javítással, ugyanannak a Valve Wine commitnak a `server_protocol.h` fájljával fordítva.
+
+Ezek teljes forrása a megadott commitok nyilvános forrása és az `src/` mappában levő javítások; a
+fordítás lépései az [src/README.md](src/README.md)-ben vannak. Szabadon módosíthatod és újrafordíthatod
+őket, és lecserélheted a `files/` mappában levő fájlokat.

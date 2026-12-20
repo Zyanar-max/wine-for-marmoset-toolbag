@@ -5,6 +5,11 @@ Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag 
 > **I made this for my own setup and I'm sharing it as is. There's no support, so please don't contact me about it.** If it doesn't work on your system, `sh install.sh --uninstall` puts everything back. Use it at your own risk.
 >
 > Vibe-coded with [Claude](https://claude.com/claude-code) (Claude Code).
+>
+> This is an unofficial project. It is not made, endorsed or supported by Marmoset LLC. Marmoset
+> Toolbag is a trademark of Marmoset LLC, NVIDIA, CUDA and OptiX are trademarks of NVIDIA
+> Corporation; the names are only used to say what this works with. This package contains no files
+> of Toolbag or of the NVIDIA driver and changes no file of either; you need your own Toolbag license.
 
 | # | Problem | Fix |
 |---|---------|-----|
@@ -214,3 +219,22 @@ Renders use the GPU fully (100% load; a test scene used about 11 of the 24 GB VR
 - GPU denoising is NVIDIA only (OptiX). On other GPUs, use CPU denoising.
 - In Toolbag's File menu the last row (Quit) is cut off and a scroll bar appears. That was so before
   these fixes too.
+
+## License
+
+The scripts and the code written for this package (`installer.py`, `install.sh`, `files/launch.sh`,
+`files/*.py`, `src/comdlg32`, `src/zbfiledlg`, `src/nvoptix` and the DLLs built from them) are under the
+MIT license, see [LICENSE](LICENSE).
+
+Two files are built from Wine and are under the **GNU Lesser General Public License 2.1 or later**, see
+[COPYING.LGPL](COPYING.LGPL):
+
+- `files/winex11.so`: Wine's X11 driver from [ValveSoftware/wine](https://github.com/ValveSoftware/wine)
+  commit `0509a0b64a4852741364c95bcdc67ae8f74ef11d` with `src/winex11/winex11-toolbag.patch`.
+- `files/nvcuda.dll`, `files/nvcuda.dll.so`: [SveSop/nvcuda](https://github.com/SveSop/nvcuda) (from Wine
+  Staging) commit `86bd2deff92e5e8f52e70d3e019f80e50db3558c` with `src/nvcuda/nvcuda-d3dkmt.patch`, built
+  with Wine's `server_protocol.h` from the same Valve Wine commit.
+
+The complete source of these is the public upstream source at those commits plus the patches in `src/`;
+the build steps are in [src/README.md](src/README.md). You may change and rebuild them and replace the
+files in `files/`.
