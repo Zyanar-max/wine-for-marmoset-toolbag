@@ -13,6 +13,9 @@ Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag 
 | 3 | Starting Toolbag a second time freezes Bottles | Only one Toolbag at a time: a second start only shows a notification |
 | 4 | Toolbag 5 needs DirectX 12 | Checks that DXVK, VKD3D-Proton and DXVK-NVAPI are on in the bottle |
 | 5 | With NVIDIA, Toolbag sometimes won't start after a reboot (`Failed to create Vulkan device, vr -3`) | The launcher checks `/dev/nvidia-uvm` before every start and creates it if it's missing |
+| 6 | Open, Import and Save use Wine's old Windows 95 style file dialog | Your desktop's own file chooser (GNOME, KDE, ...) |
+| 7 | Message boxes ("save before quitting?") look like Windows; after a minimize Toolbag comes back small, stuck in the corner; sometimes an empty black box stays on screen | GNOME message boxes centered on Toolbag; Toolbag comes back full size; the black box is removed |
+| 8 | Menus and popups are slow, flash black and jump into place | They appear only once drawn, without GNOME's window animation (patched Wine runner) |
 
 ## Requirements
 
@@ -48,6 +51,50 @@ Starting Toolbag with the ▶ button in the Bottles window isn't protected.
 
 The notification is urgent, so GNOME shows it on top of a fullscreen window too. It stays until you close it.
 
+### Native file dialogs and message boxes
+
+Toolbag uses the old Windows file dialog (`GetOpenFileName`), which Wine draws itself. A small
+`comdlg32.dll` next to `toolbag.exe` turns it into the newer dialog, and that one opens your desktop's
+own file chooser through the desktop portal (like any Flatpak app). The same DLL shows Toolbag's
+message boxes as GNOME dialogs, centered on Toolbag. If something can't be shown that way, you get
+Wine's dialog as before, so nothing gets stuck.
+
+The file chooser only lets Toolbag see what Bottles can see (see *Known limitations*).
+
+It also fixes two window problems:
+
+- **After a minimize**, GNOME resizes Toolbag's window, and Toolbag came back small, stuck in the top
+  left corner. Now it gets its old size and place back.
+- **An empty black box** sometimes stayed in the middle of the screen (shown after a minimize). It is a
+  hidden Toolbag window that GNOME was told to hide a few milliseconds after it was shown, and missed
+  that. It's now hidden again shortly after the start and after every restore.
+
+### Fast menus without black flashes
+
+Toolbag draws its menus and popups as separate DirectX 12 windows. In Wine they were "normal" windows
+for GNOME: every one got GNOME's opening animation, took the focus, was placed below the top bar
+first and then jumped into place, and showed black until Toolbag had drawn it (0.1-0.6 s). Quickly
+moving along the menu bar made it flicker.
+
+The bottle now uses **soda-11.0-10-toolbag**, a copy of the soda-11.0-10 runner (hard links, it takes
+no extra space) with a patched X11 driver (`winex11.so`):
+
+- menus and popups are left to Toolbag, like on Windows (no animation, focus changes or placement),
+- a popup stays invisible until its pixels are drawn, so it never shows as a black box,
+- a hidden window that GNOME still shows is hidden again.
+
+The patch and the build steps are in `src/winex11` (Wine is LGPL). The installer only does this if
+the bottle uses the unchanged soda-11.0-10 runner (checked by sha256).
+
+What's left: Toolbag itself needs 0.1-0.4 s (rarely over 1 s) to draw a new menu. The menu then simply
+appears a little later.
+
+### The launcher puts things back
+
+Bottles sometimes resets a bottle (for example after an update). Before every start, the launcher
+checks the settings of fixes 6-8 and puts back what's missing. This takes about 0.1 s. It uses a copy
+of the installer in `~/.local/share/wine-for-marmoset-toolbag`.
+
 ### Toolbag won't start after a reboot (NVIDIA)
 
 The NVIDIA driver needs the device file `/dev/nvidia-uvm` to create a Vulkan device. It disappears on every reboot, and something has to create it again. The Bottles (Flatpak) sandbox can't, so without it Toolbag fails with `Failed to create Vulkan device, vr -3`.
@@ -76,7 +123,8 @@ If the ray-traced viewport is slow, raise the ray tracing memory budget in Toolb
 sh install.sh --uninstall
 ```
 
-This restores the old image file associations and your menu entries, and removes the launcher and the icon.
+This restores the old image file associations, the file dialog settings, the runner and your menu
+entries, and removes the added files, the runner copy, the launcher and the icon.
 
 ## What it changes
 
@@ -84,7 +132,23 @@ This restores the old image file associations and your menu entries, and removes
 - `~/.local/bin/wine-for-marmoset-toolbag`: starts Toolbag with `bottles-cli`, unless it's already running in this bottle. With an NVIDIA driver, it first creates `/dev/nvidia-uvm` if it's missing (the file is gone after a reboot).
 - Menu entries that start Toolbag from this bottle get `Exec=` pointing to the launcher (a backup is saved next to them as `*.bak-wine-for-marmoset-toolbag`). If there's none: `~/.local/share/applications/wine-for-marmoset-toolbag.desktop`.
 - Toolbag's icon, taken from `toolbag.exe`: `~/.local/share/icons/hicolor/256x256/apps/wine-for-marmoset-toolbag.png`.
+- Next to `toolbag.exe`: `comdlg32.dll`, `tbmsgbox.py`, `tbwmfix.py`. In the bottle's `system32`:
+  `zbfiledlg.dll`, `zbfiledlg.py`.
+- `system.reg` (backup: `system.reg.bak-wine-for-marmoset-toolbag`): the file dialog classes
+  (`InprocServer32` of FileOpenDialog/FileSaveDialog) point to `zbfiledlg.dll`, and `comdlg32` is taken
+  off the `KnownDLLs` list (otherwise Wine always loads its own).
+- `user.reg` (backup: `user.reg.bak-wine-for-marmoset-toolbag`): `comdlg32` = `native,builtin` for
+  toolbag.exe only (`AppDefaults\toolbag.exe\DllOverrides`).
+- The runner `soda-11.0-10-toolbag` in Bottles' runners folder, and `Runner:` in the bottle's
+  `bottle.yml`.
+- `~/.local/share/wine-for-marmoset-toolbag`: a copy of the installer that the launcher uses to put
+  things back.
 - The old values are kept in `.wine-for-marmoset-toolbag.json` in the bottle folder, for the uninstall.
+
+To turn a single part off, add the variable in Bottles (bottle → Settings → Environment Variables):
+`TBFILEDLG_DISABLE=1` (file dialogs), `TBMSGBOX_DISABLE=1` (message boxes), `TBWMFIX_DISABLE=1`
+(minimize and black box fixes), `WINE_X11_UNMANAGED_POPUPS=0` and `WINE_X11_SHOW_AFTER_CONTENT=0`
+(menu fixes). To go back to the normal runner, choose soda-11.0-10 in the bottle's settings.
 
 ## Tested on
 
@@ -94,7 +158,7 @@ This restores the old image file associations and your menu entries, and removes
 |---|---|
 | Marmoset Toolbag | 5.03 |
 | Bottles | 67.5 (Flatpak, GNOME Platform 50 runtime) |
-| Wine runner | soda-11.0-10 (Wine 11.0) |
+| Wine runner | soda-11.0-10 (Wine 11.0), and the soda-11.0-10-toolbag copy made from it |
 | Bottle | Application environment, Windows 10, DXVK 3.1.1, VKD3D-Proton 3.0.1, DXVK-NVAPI 0.9.2, discrete GPU on, sync: fsync |
 | OS | Rocky Linux 9.8, kernel 5.14.0-687 |
 | Desktop | GNOME 40.10 on **X11** (Xorg 1.20.11), xdg-desktop-portal-gnome 41.2 |
@@ -115,3 +179,6 @@ Renders use the GPU fully (100% load; a test scene used about 11 of the 24 GB VR
 
 - Only one Toolbag at a time, and only if you start it through the launcher (see *Start Toolbag only once*).
 - Toolbag only sees folders that Bottles has access to (use Flatseal to add more).
+- The menu fixes need the soda-11.0-10 runner. With another runner, fixes 1-7 still work.
+- In Toolbag's File menu the last row (Quit) is cut off and a scroll bar appears. That was so before
+  these fixes too.

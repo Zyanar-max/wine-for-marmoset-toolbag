@@ -12,6 +12,7 @@ PREFIX='@PREFIX@'
 EXE='@EXE@'
 NAME='@NAME@'
 ICON='@ICON@'
+REPAIR='@REPAIR@'
 
 # the program itself, in this bottle
 running() {
@@ -70,11 +71,38 @@ check_nvidia_uvm() {
     return 0
 }
 
+# Optional argument: a scene file (.tbscene) to open, e.g. from a double-click in Files.
+file=
+if [ -n "$1" ]; then
+    # Bottles Flatpak only sees the folders it has access to (Desktop, E:, F:, G:).
+    case "$CLI" in
+    flatpak*)
+        if ! flatpak run --command=test "${CLI##* }" -r "$(realpath -- "$1")" 2>/dev/null; then
+            notify-send -u critical -i "$ICON" "$NAME can't see this file" \
+                "$(basename -- "$1") is in a folder Bottles has no access to. Copy it to the Desktop or to E:, F: or G: and open it from there."
+            exit 1
+        fi
+        ;;
+    esac
+    file=$(printf 'Z:%s' "$(realpath -- "$1" | sed 's|/|\\|g')")
+fi
+
 if running || starting; then
     # urgent, so GNOME shows it on top of a fullscreen window too
-    notify-send -u critical -i "$ICON" "$NAME is already running" "Only one $NAME can run at a time."
+    if [ -n "$file" ]; then
+        notify-send -u critical -i "$ICON" "$NAME is already running" \
+            "Only one $NAME can run at a time. Open $(basename -- "$1") from inside $NAME (File > Open)."
+    else
+        notify-send -u critical -i "$ICON" "$NAME is already running" "Only one $NAME can run at a time."
+    fi
     exit 0
 fi
 cleanup_stale
 check_nvidia_uvm
+# Bottles can undo some of the fixes (e.g. on a bottle update). Put them back before the start;
+# this only touches what the installer set up and never blocks the start.
+[ -n "$REPAIR" ] && [ -f "$REPAIR" ] && python3 "$REPAIR" --repair --bottle "$BOTTLE" --quiet >/dev/null 2>&1
+if [ -n "$file" ]; then
+    exec $CLI run -b "$BOTTLE" -p "$PROGRAM" "$file"
+fi
 exec $CLI run -b "$BOTTLE" -p "$PROGRAM"
