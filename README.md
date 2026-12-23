@@ -22,6 +22,7 @@ Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag 
 | 7 | Message boxes ("save before quitting?") look like Windows; after a minimize Toolbag comes back small, stuck in the corner; sometimes an empty black box stays on screen | GNOME message boxes centered on Toolbag; Toolbag comes back full size; the black box is removed |
 | 8 | Menus and popups are slow, flash black and jump into place | They appear only once drawn, without GNOME's window animation (patched Wine runner) |
 | 9 | "GPU denoising is not supported on this machine" (NVIDIA) | GPU denoising works: CUDA and OptiX bridges in the patched runner |
+| 10 | A running Toolbag shows the Bottles icon in the dock, not Toolbag's | Toolbag's own icon in the dock |
 
 ## Requirements
 
@@ -159,6 +160,7 @@ menu entries, and removes the added files, the runner copy, the launcher and the
 - In the bottle's `system.reg` (a backup is saved as `system.reg.bak-wine-for-marmoset-toolbag`): the "open" command of Wine's image classes (`pngfile`, `jpegfile`, `pjpegfile`, `giffile`) and a new class `hostimage` for `.tga .exr .psd .tif .tiff .hdr` run `winebrowser.exe "%1"`. Winebrowser hands the file to Linux (`xdg-open`, through the desktop portal in Flatpak), so it opens in your default app.
 - `~/.local/bin/wine-for-marmoset-toolbag`: starts Toolbag with `bottles-cli`, unless it's already running in this bottle. With an NVIDIA driver, it first creates `/dev/nvidia-uvm` if it's missing (the file is gone after a reboot).
 - Menu entries that start Toolbag from this bottle get `Exec=` pointing to the launcher (a backup is saved next to them as `*.bak-wine-for-marmoset-toolbag`). If there's none: `~/.local/share/applications/wine-for-marmoset-toolbag.desktop`.
+- Own icon in the dock: GNOME shows a window from the Bottles Flatpak with a menu entry's icon only if the entry's file name starts with `com.usebottles.bottles.`; otherwise you see the Bottles icon. So the menu entries get that prefix (`com.usebottles.bottles.<old name>.desktop`; a pinned dock icon stays pinned, and the uninstall gives the old names back) and a `StartupWMClass=` line with the window's class. Proton-based runners like soda give every window the same class, `steam_proton`, so the bottle gets the environment variable `SteamAppId=toolbag` (in `bottle.yml`) and Toolbag's windows become `steam_app_toolbag`.
 - Toolbag's icon, taken from `toolbag.exe`: `~/.local/share/icons/hicolor/256x256/apps/wine-for-marmoset-toolbag.png`.
 - Next to `toolbag.exe`: `comdlg32.dll`, `tbmsgbox.py`, `tbwmfix.py`. In the bottle's `system32`:
   `zbfiledlg.dll`, `zbfiledlg.py`.

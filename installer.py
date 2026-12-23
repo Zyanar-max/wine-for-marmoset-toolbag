@@ -11,6 +11,7 @@
 #   7. GNOME message boxes, full size after minimize, no black box left on screen.
 #   8. Fast menus and popups without black flashes (patched Wine runner, soda-11.0-10 only).
 #   9. GPU denoising (NVIDIA OptiX) works: CUDA and OptiX bridges in that runner (NVIDIA only).
+#  10. A running Toolbag shows Toolbag's icon in the dock, not Bottles'.
 #
 # Run it again after a Bottles update: Bottles sometimes resets the bottle's file associations.
 # Undo: sh install.sh --uninstall
@@ -341,6 +342,7 @@ def install_launcher(root, bottle, bdir, program, exe, state):
             ok('menu entry %s now starts Toolbag through the launcher' % os.path.basename(p))
         if os.path.exists(own):
             os.unlink(own)
+        entries = existing
     else:
         with open(own, 'w') as f:
             f.write('[Desktop Entry]\nType=Application\nName=Marmoset Toolbag\n'
@@ -348,8 +350,10 @@ def install_launcher(root, bottle, bdir, program, exe, state):
                     f'Icon={icon}\nCategories=Graphics;3DGraphics;\nStartupNotify=true\n'
                     'StartupWMClass=steam_proton\n')
         ok('menu entry "Marmoset Toolbag" created (with Toolbag\'s own icon)')
+        entries = [own]
     subprocess.run(['update-desktop-database', apps], capture_output=True)
     ok('a second Toolbag can\'t be started by accident (you get a notification instead)')
+    return entries
 
 
 def uninstall_launcher(state):
@@ -625,6 +629,126 @@ def repair(root, bottle):
     json.dump(state, open(state_path, 'w'), indent=1)
 
 
+# ---- own icon in the dock ------------------------------------------------------------
+# GNOME shows a window under a menu entry's icon only if the entry's StartupWMClass is the window's
+# class and, for a window from the Bottles Flatpak sandbox, only if the entry's file name starts with
+# "com.usebottles.bottles." - otherwise the window counts as Bottles itself, with Bottles' icon.
+# The class: Proton-based runners (soda, GE, ...) call every window "steam_proton", or
+# "steam_app_<SteamAppId>" when that variable is set; plain Wine uses the exe name in lower case.
+
+FLATPAK_ID = 'com.usebottles.bottles'
+DOCK_WINEX11 = ('lib/wine/x86_64-unix/winex11.so', 'lib64/wine/x86_64-unix/winex11.so',
+           'files/lib/wine/x86_64-unix/winex11.so', 'files/lib64/wine/x86_64-unix/winex11.so')
+
+
+def proton_style(root, yml):
+    runner = os.path.join(root, 'runners', read_yaml_value(yml, 'Runner') or '-')
+    for f in DOCK_WINEX11:
+        try:
+            with open(os.path.join(runner, f), 'rb') as fh:
+                return b'steam_app_%s' in fh.read()
+        except OSError:
+            pass
+    return False
+
+
+def _env_block(text):
+    return re.search(r'^Environment_Variables:[ \t]*\n((?:[ \t]+\S.*\n)*)', text, re.M)
+
+
+def get_env_var(yml, key):
+    m = _env_block(open(yml, encoding='utf-8').read())
+    k = m and re.search(r'^[ \t]+%s:[ \t]*(.*)$' % re.escape(key), m.group(1), re.M)
+    return k.group(1).strip().strip('\'"') if k else None
+
+
+def set_env_var(yml, key, value):
+    """Sets (or with None removes) one of the bottle's environment variables in bottle.yml."""
+    text = open(yml, encoding='utf-8').read()
+    text = re.sub(r'^Environment_Variables:[ \t]*\{\}[ \t]*$', 'Environment_Variables:', text, count=1,
+                  flags=re.M)
+    m = _env_block(text)
+    if not m:
+        return False
+    block = re.sub(r'^[ \t]+%s:.*\n' % re.escape(key), '', m.group(1), flags=re.M)
+    if value is not None:
+        block += f'    {key}: {value}\n'
+    text = text[:m.start()] + 'Environment_Variables:' + ('\n' if block else ' {}\n') + block + text[m.end():]
+    open(yml, 'w', encoding='utf-8').write(text)
+    return True
+
+
+def window_class(root, yml, exe, app_id, state):
+    """Class of the program's windows; on a Proton-based runner it gets its own (SteamAppId)."""
+    if not proton_style(root, yml):
+        return os.path.basename(exe).lower()
+    cur = get_env_var(yml, 'SteamAppId')
+    if cur:
+        return 'steam_app_' + cur
+    if set_env_var(yml, 'SteamAppId', app_id):
+        state['steam_app_id'] = app_id
+        return 'steam_app_' + app_id
+    return 'steam_proton'
+
+
+def rename_favorite(old, new):
+    """Keeps a pinned dock icon when its menu entry gets a new file name."""
+    try:
+        r = subprocess.run(['gsettings', 'get', 'org.gnome.shell', 'favorite-apps'],
+                           capture_output=True, text=True)
+    except FileNotFoundError:
+        return
+    favs = re.findall(r"'([^']*)'", r.stdout) if r.returncode == 0 else []
+    if old not in favs:
+        return
+    out = []
+    for f in favs:
+        f = new if f == old else f
+        if f not in out:
+            out.append(f)
+    subprocess.run(['gsettings', 'set', 'org.gnome.shell', 'favorite-apps',
+                    '[' + ', '.join("'%s'" % f for f in out) + ']'], capture_output=True)
+
+
+def apply_dock(root, yml, exe, app_id, entries, state):
+    """Gives the program its own icon in the dock instead of Bottles'. Returns the window class."""
+    wm_class = window_class(root, yml, exe, app_id, state)
+    flatpak = '/.var/app/%s/' % FLATPAK_ID in root
+    renamed = state.setdefault('renamed', {})
+    for p in entries:
+        text = open(p, encoding='utf-8').read()
+        if re.search(r'^StartupWMClass=', text, re.M):
+            text = re.sub(r'^StartupWMClass=.*$', lambda _: 'StartupWMClass=' + wm_class, text, count=1,
+                          flags=re.M)
+        else:
+            text = re.sub(r'^(Exec=.*)$', lambda m: m.group(1) + '\nStartupWMClass=' + wm_class, text,
+                          count=1, flags=re.M)
+        d, f = os.path.split(p)
+        new = os.path.join(d, FLATPAK_ID + '.' + f) if flatpak and not f.startswith(FLATPAK_ID + '.') else p
+        open(new, 'w', encoding='utf-8').write(text)
+        if new != p:
+            os.unlink(p)
+            renamed[p] = new
+            rename_favorite(f, os.path.basename(new))
+    subprocess.run(['update-desktop-database', os.path.join(DATA, 'applications')], capture_output=True)
+    return wm_class
+
+
+def undo_dock_names(state):
+    """Gives renamed menu entries their old file names back (before a re-install and on uninstall)."""
+    for old, new in state.pop('renamed', {}).items():
+        if os.path.exists(new):
+            os.replace(new, old)
+            rename_favorite(os.path.basename(new), os.path.basename(old))
+
+
+def remove_dock(yml, state):
+    undo_dock_names(state)
+    app_id = state.pop('steam_app_id', None)
+    if app_id and get_env_var(yml, 'SteamAppId') == app_id:
+        set_env_var(yml, 'SteamAppId', None)
+
+
 # ---- install / uninstall -------------------------------------------------------------
 
 def install(root, bottle):
@@ -634,6 +758,8 @@ def install(root, bottle):
     state = json.load(open(state_path)) if os.path.exists(state_path) else {}
     exe = find_exe(bdir)
     program = find_program(yml)
+    undo_dock_names(state)              # step 10 renames the menu entries again
+    entries = []
 
     say('\n1. Images open in your Linux image viewer')
     system_reg = os.path.join(bdir, 'system.reg')
@@ -657,7 +783,7 @@ def install(root, bottle):
         warn('Toolbag is not added as a program in this bottle, skipped.')
         warn('In Bottles: open the bottle -> Programs -> "..." -> Add program -> toolbag.exe, then run this again.')
     else:
-        install_launcher(root, bottle, bdir, program, exe, state)
+        entries = install_launcher(root, bottle, bdir, program, exe, state)
 
     say('\n4. Bottle settings')
     for key, label, why in (('dxvk', 'DXVK', 'DirectX 11'),
@@ -693,6 +819,13 @@ def install(root, bottle):
     else:
         warn(f'needs the runner {FIX_RUNNER} from step 8, skipped. CPU denoising still works.')
 
+    say('\n10. Toolbag\'s own icon in the dock')
+    if entries:
+        wm_class = apply_dock(root, yml, exe or 'toolbag.exe', 'toolbag', entries, state)
+        ok(f'a running Toolbag shows its own icon, not Bottles\' (window class {wm_class})')
+    else:
+        warn('no menu entry (see step 2), skipped')
+
     json.dump(state, open(state_path, 'w'), indent=1)
     say('\nDone. Start Toolbag from the menu or the dock.')
     say('After a Bottles update, run this script again if images stop opening.')
@@ -711,6 +844,7 @@ def uninstall(root, bottle):
     remove_native(bdir, state)
     remove_gpu(root, bdir, state)
     remove_runner(root, bdir, state)
+    remove_dock(os.path.join(bdir, 'bottle.yml'), state)
     uninstall_launcher(state)
     if os.path.isdir(os.path.join(DATA, TAG)):
         shutil.rmtree(os.path.join(DATA, TAG))
