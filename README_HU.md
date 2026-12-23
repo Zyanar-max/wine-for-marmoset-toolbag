@@ -22,6 +22,7 @@ Javítások ahhoz, hogy a **Marmoset Toolbag** Linuxon, **Bottles**-ben rendesen
 | 7 | Az üzenetablakok („mented kilépés előtt?”) windowsosak; minimalizálás után a Toolbag kicsiként, a sarokba ragadva jön vissza; néha egy üres fekete doboz a képernyőn marad | GNOME-os üzenetablakok a Toolbag közepén; a Toolbag teljes méretben jön vissza; a fekete doboz eltűnik |
 | 8 | A menük és felugró ablakok lassúak, feketén villannak és a helyükre ugranak | Csak kirajzolva jelennek meg, a GNOME ablakanimációja nélkül (javított Wine runner) |
 | 9 | „GPU denoising is not supported on this machine” (NVIDIA) | Működik a GPU-s zajszűrés: CUDA- és OptiX-híd a javított runnerben |
+| 10 | A futó Toolbag a dokkon a Bottles ikonjával látszik, nem a sajátjával | A Toolbag saját ikonja látszik a dokkon |
 
 ## Ami kell hozzá
 
@@ -164,6 +165,7 @@ Visszaállítja a képek régi társításait, a fájlablak- és CUDA-beállít�
 - A bottle `system.reg` fájljában (mentés: `system.reg.bak-wine-for-marmoset-toolbag`): a Wine képosztályainak (`pngfile`, `jpegfile`, `pjpegfile`, `giffile`) megnyitó parancsa, valamint egy új `hostimage` osztály a `.tga .exr .psd .tif .tiff .hdr` fájloknak a `winebrowser.exe "%1"` parancsot futtatja. A winebrowser átadja a fájlt a Linuxnak (`xdg-open`, Flatpakban az asztali portálon keresztül), így az alapértelmezett programodban nyílik meg.
 - `~/.local/bin/wine-for-marmoset-toolbag`: a `bottles-cli`-vel indítja a Toolbaget, kivéve, ha már fut ebben a bottle-ben. NVIDIA driverrel előtte létrehozza a `/dev/nvidia-uvm` fájlt, ha hiányzik (újraindítás után eltűnik).
 - Azok a menübejegyzések, amelyek ebből a bottle-ből indítják a Toolbaget, az indítóra mutató `Exec=` sort kapnak (mentés mellettük: `*.bak-wine-for-marmoset-toolbag`). Ha nincs ilyen: `~/.local/share/applications/wine-for-marmoset-toolbag.desktop`.
+- Saját ikon a dokkon: a GNOME a Bottles Flatpakból jövő ablakot csak akkor mutatja egy menübejegyzés ikonjával, ha a bejegyzés fájlneve `com.usebottles.bottles.`-szal kezdődik, különben a Bottles ikonja látszik. Ezért a menübejegyzések ezt az előtagot kapják (`com.usebottles.bottles.<régi név>.desktop`; a dokkra rögzített ikon rögzítve marad, az eltávolítás pedig visszaadja a régi neveket), és egy `StartupWMClass=` sort az ablak nevével. A Proton-alapú runnerek (pl. a soda) minden ablakot ugyanazzal a névvel jelölnek (`steam_proton`), ezért a bottle kap egy `SteamAppId=toolbag` környezeti változót (a `bottle.yml`-ben), és a Toolbag ablakainak neve `steam_app_toolbag` lesz.
 - A Toolbag ikonja a `toolbag.exe`-ből: `~/.local/share/icons/hicolor/256x256/apps/wine-for-marmoset-toolbag.png`.
 - A `toolbag.exe` mellett: `comdlg32.dll`, `tbmsgbox.py`, `tbwmfix.py`. A bottle `system32` mappájában:
   `zbfiledlg.dll`, `zbfiledlg.py`.
