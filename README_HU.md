@@ -199,7 +199,7 @@ A CUDA- és OptiX-híd forrása az `src/nvcuda` és az `src/nvoptix` mappában v
 | | Verzió |
 |---|---|
 | Marmoset Toolbag | 5.03 |
-| Bottles | 67.5 (Flatpak, GNOME Platform 50 runtime) |
+| Bottles | 67.12 (Flatpak, GNOME Platform 50 runtime) |
 | Wine runner | soda-11.0-10 (Wine 11.0), és a belőle készült soda-11.0-10-toolbag |
 | Bottle | Application környezet, Windows 10, DXVK 3.1.1, VKD3D-Proton 3.0.1, DXVK-NVAPI 0.9.2, dedikált GPU bekapcsolva, sync: fsync |
 | Rendszer | Rocky Linux 9.8 (kernel 5.14.0-687.61.1) és 9.9 (kernel 5.14.0-741.37.1) |
