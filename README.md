@@ -28,7 +28,7 @@ Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag 
 
 - [Bottles](https://usebottles.com) (Flatpak or native)
 - Marmoset Toolbag installed in a bottle (tested: Toolbag 5.03), added as a program in Bottles
-- An X11 desktop or XWayland. Tested on Rocky Linux 9 with GNOME on X11.
+- An X11 desktop or XWayland. Tested on Rocky Linux 9.8 and 9.9 with GNOME on X11.
 
 **Tip for the Toolbag installer:** Bottles (Flatpak) can't see your Downloads folder. Put the installer on a drive or in a folder Bottles can see, or copy it into the bottle's `drive_c`.
 
@@ -197,7 +197,7 @@ The source of the CUDA and OptiX bridges is in `src/nvcuda` and `src/nvoptix`, w
 | Bottles | 67.5 (Flatpak, GNOME Platform 50 runtime) |
 | Wine runner | soda-11.0-10 (Wine 11.0), and the soda-11.0-10-toolbag copy made from it |
 | Bottle | Application environment, Windows 10, DXVK 3.1.1, VKD3D-Proton 3.0.1, DXVK-NVAPI 0.9.2, discrete GPU on, sync: fsync |
-| OS | Rocky Linux 9.8, kernel 5.14.0-687 |
+| OS | Rocky Linux 9.8 (kernel 5.14.0-687.61.1) and 9.9 (kernel 5.14.0-741.37.1) |
 | Desktop | GNOME 40.10 on **X11** (Xorg 1.20.11), xdg-desktop-portal-gnome 41.2 |
 | GPU driver | NVIDIA 580.178.04 (open kernel module) |
 
