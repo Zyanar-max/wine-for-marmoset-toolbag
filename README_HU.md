@@ -28,7 +28,7 @@ Javítások ahhoz, hogy a **Marmoset Toolbag** Linuxon, **Bottles**-ben rendesen
 
 - [Bottles](https://usebottles.com) (Flatpak vagy natív)
 - Egy bottle-be telepített Marmoset Toolbag (kipróbálva: Toolbag 5.03), programként felvéve a Bottlesben
-- X11 asztal vagy XWayland. Kipróbálva: Rocky Linux 9, GNOME, X11.
+- X11 asztal vagy XWayland. Kipróbálva: Rocky Linux 9.8 és 9.9, GNOME, X11.
 
 **Tipp a Toolbag telepítőjéhez:** a Bottles (Flatpak) nem látja a Letöltések mappát. A telepítőt tedd olyan meghajtóra vagy mappába, amit a Bottles lát, vagy másold a bottle `drive_c` mappájába.
 
@@ -202,7 +202,7 @@ A CUDA- és OptiX-híd forrása az `src/nvcuda` és az `src/nvoptix` mappában v
 | Bottles | 67.5 (Flatpak, GNOME Platform 50 runtime) |
 | Wine runner | soda-11.0-10 (Wine 11.0), és a belőle készült soda-11.0-10-toolbag |
 | Bottle | Application környezet, Windows 10, DXVK 3.1.1, VKD3D-Proton 3.0.1, DXVK-NVAPI 0.9.2, dedikált GPU bekapcsolva, sync: fsync |
-| Rendszer | Rocky Linux 9.8, kernel 5.14.0-687 |
+| Rendszer | Rocky Linux 9.8 (kernel 5.14.0-687.61.1) és 9.9 (kernel 5.14.0-741.37.1) |
 | Asztal | GNOME 40.10, **X11** (Xorg 1.20.11), xdg-desktop-portal-gnome 41.2 |
 | Videókártya-meghajtó | NVIDIA 580.178.04 (open kernel module) |
 
