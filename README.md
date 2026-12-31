@@ -2,14 +2,16 @@
 
 Fixes for running **Marmoset Toolbag** on Linux in **Bottles**. Install Toolbag in a bottle, run one script, and you're done.
 
+> [!IMPORTANT]
+> **You need your own valid Marmoset Toolbag license.** Toolbag is not included; you install it yourself with its original installer.
+>
+> This is an unofficial project, not made, endorsed or supported by Marmoset LLC. It only fixes the Wine side: it contains no files of Toolbag or of the NVIDIA driver, doesn't change the files of either, and doesn't bypass licensing. Cracked copies are not supported.
+>
+> Marmoset Toolbag is a trademark of Marmoset LLC. NVIDIA, CUDA and OptiX are trademarks of NVIDIA Corporation. The names are only used to say what this works with.
+
 > **I made this for my own setup and I'm sharing it as is. There's no support, so please don't contact me about it.** If it doesn't work on your system, `sh install.sh --uninstall` puts everything back. Use it at your own risk.
 >
 > Vibe-coded with [Claude](https://claude.com/claude-code) (Claude Code).
->
-> This is an unofficial project. It is not made, endorsed or supported by Marmoset LLC. Marmoset
-> Toolbag is a trademark of Marmoset LLC, NVIDIA, CUDA and OptiX are trademarks of NVIDIA
-> Corporation; the names are only used to say what this works with. This package contains no files
-> of Toolbag or of the NVIDIA driver and changes no file of either; you need your own Toolbag license.
 
 | # | Problem | Fix |
 |---|---------|-----|

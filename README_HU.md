@@ -2,14 +2,16 @@
 
 Javítások ahhoz, hogy a **Marmoset Toolbag** Linuxon, **Bottles**-ben rendesen működjön. Telepítsd a Toolbaget egy bottle-be, futtass le egy szkriptet, és kész.
 
+> [!IMPORTANT]
+> **Saját, érvényes Marmoset Toolbag-licenc kell hozzá.** A Toolbag nincs a csomagban, az eredeti telepítőjével te telepíted.
+>
+> Ez egy nem hivatalos projekt, a Marmoset LLC nem készítette, nem hagyta jóvá és nem támogatja. Csak a Wine oldalát javítja: nincs benne Toolbag- vagy NVIDIA-driverfájl, egyiknek a fájljait sem módosítja, és a licencelést nem kerüli meg. Crackelt példányt nem támogat.
+>
+> A Marmoset Toolbag a Marmoset LLC védjegye. Az NVIDIA, a CUDA és az OptiX az NVIDIA Corporation védjegyei. A nevek csak azt jelzik, mivel működik a csomag.
+
 > **Ezt a saját gépemre készítettem, és úgy osztom meg, ahogy van. Támogatást nem adok hozzá, kérlek, ne keress meg vele.** Ha nálad nem működik, a `sh install.sh --uninstall` mindent visszaállít. Csak saját felelősségre használd.
 >
 > Vibe coding, [Claude](https://claude.com/claude-code)-dal (Claude Code) készült.
->
-> Ez nem hivatalos projekt: nem a Marmoset LLC készítette, nem hagyta jóvá és nem támogatja. A Marmoset
-> Toolbag a Marmoset LLC védjegye, az NVIDIA, a CUDA és az OptiX az NVIDIA Corporation védjegyei; a
-> nevek csak azt jelzik, mivel működik. A csomag nem tartalmaz Toolbag- vagy NVIDIA-driverfájlt, és
-> egyiknek a fájljait sem módosítja; saját Toolbag-licenc kell hozzá.
 
 | # | Probléma | Megoldás |
 |---|----------|----------|
